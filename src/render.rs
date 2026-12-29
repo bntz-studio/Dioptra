@@ -17,7 +17,7 @@ use windows::core::{Interface, Result};
 use crate::app::Canvas;
 use crate::color::{self, Screen};
 use crate::decode::Picture;
-use crate::overlay::{self, Fonts, Overlay, SECONDARY};
+use crate::overlay::{self, Fonts, Overlay, SECONDARY, Uploaded};
 use crate::text;
 use crate::view::View;
 
@@ -41,6 +41,7 @@ pub struct Renderer {
     size: (u32, u32),
     /// Foto ya copiada a la gráfica. Solo se guarda la visible.
     photo: Option<(Arc<Picture>, ID2D1Bitmap1)>,
+    thumbs: Uploaded,
     /// Colores de la pantalla en la que está la ventana.
     screen: Screen,
     /// Fuentes para una resolución concreta. Se crean al primer uso.
@@ -121,7 +122,7 @@ impl Renderer {
             let d2d = d2d.CreateDevice(&dxgi)?;
             let context = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
-            Ok(Renderer { hwnd, dxgi, gpu, d2d, context, swap, size: (0, 0), photo: None, screen: None, fonts: None })
+            Ok(Renderer { hwnd, dxgi, gpu, d2d, context, swap, size: (0, 0), photo: None, thumbs: Vec::new(), screen: None, fonts: None })
         }
     }
 
@@ -203,9 +204,13 @@ impl Renderer {
             let drawn = drawn.and_then(|()| match overlay {
                 Some(o) => {
                     self.load_fonts()?;
-                    self.fonts.as_ref().map_or(Ok(()), |(_, f)| overlay::draw(&self.context, o, f))
+                    let Some((_, fonts)) = &self.fonts else { return Ok(()) };
+                    overlay::draw(&self.context, o, fonts, &mut self.thumbs)
                 }
-                None => Ok(()),
+                None => {
+                    self.thumbs.clear();
+                    Ok(())
+                }
             });
             self.context.EndDraw(None, None)?;
             drawn?;

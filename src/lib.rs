@@ -12,3 +12,4 @@ pub mod ui;
 pub mod overlay;
 pub mod color;
 pub mod metadata;
+pub mod thumbs;

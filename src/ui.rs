@@ -1,5 +1,6 @@
 //! Controles flotantes: posición, visibilidad y clics. No dibuja ni llama a Windows.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::app::{Command, Point};
@@ -7,6 +8,10 @@ use crate::metadata::Info;
 use crate::text;
 
 const IDLE: Duration = Duration::from_secs(3);
+/// Alto de la tira de miniaturas.
+const STRIP: f32 = 76.0;
+/// Franja inferior que hace aparecer la tira.
+const EDGE: f32 = 4.0;
 const FADE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -44,6 +49,8 @@ pub enum Control {
 pub enum Hit {
     Control(Control),
     MenuItem(usize),
+    /// Foto de la tira, por su posición en la carpeta.
+    Thumb(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +63,13 @@ pub struct Layout {
     pub separators: Vec<Rect>,
     pub menu: Option<(Rect, Vec<Rect>)>,
     pub panel: Option<Panel>,
+    pub strip: Option<Strip>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Strip {
+    pub rect: Rect,
+    pub thumbs: Vec<(usize, Rect)>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,7 +136,7 @@ pub fn layout(win: Point, scale: f32) -> Layout {
     if counter.x + counter.w + px(8.0) > dock.x {
         counter.y = dock.y - size.1 - px(8.0);
     }
-    Layout { items, titlebar, counter, dock, separators, menu: None, panel: None }
+    Layout { items, titlebar, counter, dock, separators, menu: None, panel: None, strip: None }
 }
 
 impl Layout {
@@ -136,6 +150,30 @@ impl Layout {
         let panel = Rect { x, y: self.dock.y - px(8.0) - h, w, h };
         let rows = (0..count).map(|i| Rect { x: x + pad, y: panel.y + pad + row * i as f32, w: w - pad * 2.0, h: row });
         self.menu = Some((panel, rows.collect()));
+    }
+
+    /// Añade la tira de miniaturas abajo y sube el resto. Va antes que el panel y el menú.
+    pub fn add_strip(&mut self, index: usize, count: usize, scale: f32) {
+        let px = |v: f32| (v * scale).round();
+        let bottom = self.dock.y + self.dock.h + px(16.0);
+        let rect = Rect { x: 0.0, y: bottom - px(STRIP), w: self.titlebar.w, h: px(STRIP) };
+        let (side, pitch) = (px(56.0), px(62.0));
+        let range = strip_range(index, count, rect.w - px(16.0), pitch);
+        let left = ((rect.w - pitch * range.len() as f32 + pitch - side) / 2.0).round();
+        let first = range.start;
+        let y = rect.y + px(8.0);
+        let thumbs = range.map(|i| (i, Rect { x: left + pitch * (i - first) as f32, y, w: side, h: side })).collect();
+
+        let up = px(STRIP - 8.0);
+        let dock = self.dock;
+        let moved = self.items.iter_mut().filter(|(_, r)| dock.contains((r.x, r.y))).map(|(_, r)| r);
+        moved.chain(&mut self.separators).chain([&mut self.counter, &mut self.dock]).for_each(|r| r.y -= up);
+        for (c, r) in &mut self.items {
+            if matches!(c, Control::Prev | Control::Next) {
+                r.y -= (up / 2.0).round();
+            }
+        }
+        self.strip = Some(Strip { rect, thumbs });
     }
 
     /// Añade el panel de información arriba a la derecha y aparta la flecha.
@@ -161,11 +199,15 @@ impl Layout {
         {
             return rows.iter().position(|r| r.contains(p)).map(Hit::MenuItem);
         }
+        if let Some((i, _)) = self.strip.as_ref().and_then(|s| s.thumbs.iter().find(|(_, r)| r.contains(p))) {
+            return Some(Hit::Thumb(*i));
+        }
         self.items.iter().find(|(_, r)| r.contains(p)).map(|(c, _)| Hit::Control(*c))
     }
 
     fn on_panel(&self, p: Point) -> bool {
         self.menu.as_ref().is_some_and(|(r, _)| r.contains(p)) || self.dock.contains(p)
+            || self.strip.as_ref().is_some_and(|s| s.rect.contains(p))
             || self.panel.as_ref().is_some_and(|i| i.rect.contains(p))
             || self.hit(p).is_some()
     }
@@ -192,6 +234,13 @@ impl Fader {
     }
 }
 
+/// Fotos que caben en la tira, con la actual en el centro salvo en los extremos.
+pub fn strip_range(index: usize, count: usize, width: f32, thumb: f32) -> Range<usize> {
+    let fits = ((width / thumb) as usize).max(1).min(count);
+    let start = index.saturating_sub(fits / 2).min(count - fits);
+    start..start + fits
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Press {
     /// El clic es para la foto.
@@ -204,13 +253,15 @@ pub struct Ui {
     pub fader: Fader,
     pub hover: Option<Hit>,
     pub menu_open: bool,
+    /// La tira apareció al acercar el ratón al borde inferior.
+    pub peek: bool,
     pressed: Option<Hit>,
     mouse: Option<Point>,
 }
 
 impl Ui {
     pub fn new(now: Instant) -> Ui {
-        Ui { fader: Fader::new(now), hover: None, menu_open: false, pressed: None, mouse: None }
+        Ui { fader: Fader::new(now), hover: None, menu_open: false, peek: false, pressed: None, mouse: None }
     }
 
     pub fn held(&self) -> bool {
@@ -237,6 +288,14 @@ impl Ui {
         let changed = hover != self.hover;
         self.hover = hover;
         changed || faded
+    }
+
+    /// Muestra la tira al tocar el borde inferior y la quita al salir de ella.
+    /// Devuelve `true` si cambió.
+    pub fn edge(&mut self, p: Point, win: Point, scale: f32) -> bool {
+        let height = if self.peek { STRIP } else { EDGE };
+        let peek = p.1 >= win.1 - height * scale;
+        std::mem::replace(&mut self.peek, peek) != peek
     }
 
     /// El ratón salió de la ventana. Devuelve `true` si hay que redibujar.
@@ -400,6 +459,54 @@ mod tests {
         let exif = Exif { iso: Some("ISO 100".into()), ..Default::default() };
         let rows = info_rows(&Info { exif, space: "sRGB".into(), histogram });
         assert_eq!(rows, [("ISO", "100".to_string()), ("Color", "sRGB".to_string())]);
+    }
+
+    #[test]
+    fn strip_range_is_centered_and_clamped() {
+        assert_eq!(strip_range(50, 100, 1000.0, 100.0), 45..55);
+        assert_eq!(strip_range(0, 100, 1000.0, 100.0), 0..10);
+        assert_eq!(strip_range(99, 100, 1000.0, 100.0), 90..100);
+        assert_eq!(strip_range(2, 4, 1000.0, 100.0), 0..4);
+        assert_eq!(strip_range(3, 6000, 10.0, 100.0), 3..4);
+        assert_eq!(strip_range(0, 0, 1000.0, 100.0), 0..0);
+    }
+
+    #[test]
+    fn strip_pushes_controls_up() {
+        for win in [(480.0, 360.0), (960.0, 600.0), (3840.0, 2160.0)] {
+            for s in [1.0, 1.5, 2.0] {
+                let size = (win.0 * s, win.1 * s);
+                let mut l = layout(size, s);
+                l.add_strip(3000, 6000, s);
+                l.add_panel(7, s);
+                let strip = l.strip.clone().unwrap();
+                assert_eq!(strip.rect.y + strip.rect.h, size.1);
+                let of = |c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
+                let panel = l.panel.clone().unwrap().rect;
+                let all =
+                    [strip.rect, l.titlebar, l.dock, l.counter, panel, of(Control::Prev), of(Control::Next)];
+                for (i, a) in all.iter().enumerate() {
+                    assert!(all[i + 1..].iter().all(|b| !a.overlaps(b)), "{win:?} {s} {all:?}");
+                }
+                assert!(l.dock.contains(center(of(Control::ZoomMenu))));
+                assert!(strip.thumbs.iter().any(|(i, _)| *i == 3000));
+                for (i, (_, r)) in strip.thumbs.iter().enumerate() {
+                    assert!(r.x >= 0.0 && r.x + r.w <= size.0 && r.y >= strip.rect.y);
+                    assert!(strip.thumbs[i + 1..].iter().all(|(_, b)| !r.overlaps(b)));
+                }
+                let (i, r) = strip.thumbs[1];
+                assert_eq!(l.hit(center(r)), Some(Hit::Thumb(i)));
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_edge_reveals_the_strip_until_the_mouse_leaves_it() {
+        let mut u = Ui::new(Instant::now());
+        assert!(!u.edge((700.0, 850.0), WIN, 1.0) && !u.peek);
+        assert!(u.edge((700.0, 897.0), WIN, 1.0) && u.peek);
+        assert!(!u.edge((700.0, 850.0), WIN, 1.0) && u.peek, "sigue mientras está sobre la tira");
+        assert!(u.edge((700.0, 700.0), WIN, 1.0) && !u.peek);
     }
 
     #[test]

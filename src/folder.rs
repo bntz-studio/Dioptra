@@ -18,7 +18,7 @@ const EXTENSIONS: &[&str] = &[
 /// OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
 const CLOUD_MASK: u32 = 0x441000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub path: PathBuf,
     pub size: u64,

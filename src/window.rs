@@ -27,11 +27,12 @@ use windows::core::{HSTRING, Result, w};
 use crate::app::{App, Canvas, Command, Effect, Point};
 use crate::color::{self, Screen};
 use crate::decode::{Detail, Picture};
-use crate::folder::Folder;
+use crate::folder::{Entry, Folder};
 use crate::metadata::{self, Info};
-use crate::overlay::Overlay;
+use crate::overlay::{Overlay, Thumb};
 use crate::render::{Renderer, is_lost};
 use crate::text;
+use crate::thumbs::{Thumbs, thumbnail};
 use crate::ui::{self, Control, Hit, Layout, Press, Ui, ZOOM_LEVELS};
 use crate::worker::{Done, Pool};
 
@@ -55,6 +56,7 @@ enum Event {
     Refreshed(Folder),
     Info(PathBuf, Info),
     Screen(Screen),
+    Thumb(Entry, Option<Arc<Picture>>),
 }
 
 #[derive(Clone)]
@@ -98,6 +100,10 @@ struct Viewer {
     app: App,
     pool: Pool,
     info: Pool<InfoJob>,
+    thumbs: Thumbs,
+    thumb_pool: Pool<(Entry, u32)>,
+    /// Últimas miniaturas pedidas.
+    thumbs_asked: Vec<(Entry, u32)>,
     screen: Screen,
     monitor: HMONITOR,
     mail: Mailbox,
@@ -119,6 +125,28 @@ struct Viewer {
 }
 
 impl Viewer {
+    fn has_strip(&self) -> bool {
+        let some = self.app.folder.as_ref().is_some_and(|f| !f.entries.is_empty());
+        some && (self.app.strip || self.ui.peek)
+    }
+
+    /// Pide las miniaturas que faltan. Mientras carga la foto, no compite con ella.
+    fn request_thumbs(&mut self, l: &Layout, scale: f32) {
+        let (Some(strip), Some(f)) = (&l.strip, &self.app.folder) else { return };
+        if matches!(self.app.canvas, Canvas::Loading) {
+            return;
+        }
+        let (Some((first, _)), Some((last, _))) = (strip.thumbs.first(), strip.thumbs.last()) else { return };
+        // Con fotos 3:2, el lado corto cubre los 56 puntos del cuadro.
+        let side = (84.0 * scale).round() as u32;
+        let missing = self.thumbs.missing(&f.entries, *first..*last + 1, f.index);
+        let jobs: Vec<_> = missing.into_iter().map(|e| (e, side)).collect();
+        if jobs != self.thumbs_asked {
+            self.thumbs_asked = jobs.clone();
+            self.thumb_pool.set_wanted(jobs);
+        }
+    }
+
     /// Controles que tienen sentido ahora mismo.
     fn layout(&self, win: Point, scale: f32) -> Layout {
         let mut l = ui::layout(win, scale);
@@ -134,6 +162,9 @@ impl Viewer {
         if !photo {
             l.dock = Default::default();
             l.separators.clear();
+        }
+        if let (true, Some(f)) = (self.has_strip(), &self.app.folder) {
+            l.add_strip(f.index, f.entries.len(), scale);
         }
         if self.app.panel && matches!(self.app.canvas, Canvas::Photo(_) | Canvas::Loading) {
             l.add_panel(self.app.last_info().map_or(ALL_ROWS, |i| ui::info_rows(i).len()), scale);
@@ -156,8 +187,19 @@ impl Viewer {
         };
         let zoom = app.zoom_target();
         let level = if app.view.fit { Some(0) } else { ZOOM_LEVELS.iter().position(|l| l.1 == Some(zoom)) };
+        let layout = self.layout(win, scale);
+        let thumbs = match (&layout.strip, &app.folder) {
+            (Some(s), Some(f)) => s
+                .thumbs
+                .iter()
+                .filter_map(|(i, _)| f.entries.get(*i).map(|e| (*i, e)))
+                .map(|(i, e)| Thumb { pic: self.thumbs.get(e), cloud: e.cloud_only, current: i == f.index })
+                .collect(),
+            _ => Vec::new(),
+        };
         Overlay {
-            layout: self.layout(win, scale),
+            layout,
+            thumbs,
             opacity,
             scale,
             hover: self.ui.hover,
@@ -309,7 +351,9 @@ fn pointer(hwnd: HWND, p: Point, frame: bool) {
     let (win, s) = (client_size(hwnd), scale(hwnd));
     let state = with(hwnd, |v| {
         let l = v.layout(win, s);
-        (v.ui.moved(Instant::now(), p, &l), std::mem::replace(&mut v.tracking, true))
+        // Al arrastrar la foto hasta abajo no debe aparecer la tira.
+        let edge = v.drag.is_none() && v.ui.edge(p, win, s);
+        (v.ui.moved(Instant::now(), p, &l) || edge, std::mem::replace(&mut v.tracking, true))
     });
     let Some((changed, tracking)) = state else { return };
     if !tracking {
@@ -355,6 +399,7 @@ fn release(hwnd: HWND, p: Point) {
             invalidate(hwnd);
             ui::zoom_command(i)
         }
+        Some(Hit::Thumb(i)) => Command::GoTo(i),
         Some(Hit::Control(c)) => match c {
             Control::ZoomMenu => {
                 with(hwnd, |v| v.ui.menu_open = !v.ui.menu_open);
@@ -394,7 +439,7 @@ fn paint(hwnd: HWND) {
     with(hwnd, |v| {
         let opacity = v.ui.opacity(now);
         let first = !v.started && matches!(v.app.canvas, Canvas::Loading | Canvas::Photo(_));
-        let overlay = ((opacity > 0.0 || v.app.panel) && !first).then(|| v.overlay(win, s, maximized, opacity));
+        let overlay = ((opacity > 0.0 || v.app.panel || v.has_strip()) && !first).then(|| v.overlay(win, s, maximized, opacity));
         animating |= opacity > 0.0 && opacity < 1.0;
         if matches!(v.app.canvas, Canvas::Photo(_) | Canvas::Message(_)) && !v.started {
             v.started = true;
@@ -403,6 +448,9 @@ fn paint(hwnd: HWND) {
         if opacity == 0.0 && v.app.fullscreen {
             // SAFETY: oculta el cursor de este hilo.
             unsafe { SetCursor(None) };
+        }
+        if let Some(o) = &overlay {
+            v.request_thumbs(&o.layout, s);
         }
         for _ in 0..2 {
             if v.renderer.is_none() {
@@ -519,6 +567,10 @@ fn drain(hwnd: HWND) {
                 if let Some(effects) = with(hwnd, |v| v.app.on_info(p, i)) {
                     perform(hwnd, effects);
                 }
+            }
+            Event::Thumb(e, p) => {
+                with(hwnd, |v| v.thumbs.insert(e, p));
+                invalidate(hwnd);
             }
             Event::Screen(s) => {
                 if with(hwnd, |v| std::mem::replace(&mut v.screen, s.clone()) != s) == Some(true) {
@@ -712,9 +764,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             }
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
+                // Pasar del borde al interior también avisa: ahí el ratón no se ha ido.
+                let mut at = POINT::default();
+                let _ = GetCursorPos(&mut at);
+                let inside = WindowFromPoint(at) == hwnd;
                 if with(hwnd, |v| {
                     v.tracking = false;
-                    v.ui.left(Instant::now())
+                    let hidden = !inside && std::mem::take(&mut v.ui.peek);
+                    v.ui.left(Instant::now()) || hidden
                 }) == Some(true)
                 {
                     invalidate(hwnd);
@@ -769,6 +826,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                     VK_F | VK_F11 if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Fullscreen),
+                    VK_T if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleStrip),
                     VK_I if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleInfo),
                     VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
                     _ => {}
@@ -837,6 +895,13 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             |j: &InfoJob| metadata::inspect(&j.path, &j.pic),
             move |j, r| r.into_iter().for_each(|i| to.send(Event::Info(j.path.clone(), i))),
         );
+        let to = mail.clone();
+        let thumb_pool = Pool::start(
+            2,
+            true,
+            |(e, side): &(Entry, u32)| thumbnail(e, *side).map(Arc::new),
+            move |(e, _), r| to.send(Event::Thumb(e, r.flatten())),
+        );
         let mut app = App::new(fit);
         // La foto se empieza a decodificar antes de crear la ventana.
         let mut start = Vec::new();
@@ -878,7 +943,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         )?;
         let bench = bench.then(Bench::default);
         let mail_hwnd = mail.hwnd.clone();
-        let viewer = Box::new(RefCell::new(Viewer { app, pool, info, screen: None, monitor, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
+        let viewer = Box::new(RefCell::new(Viewer { app, pool, info, thumbs: Thumbs::default(), thumb_pool, thumbs_asked: Vec::new(), screen: None, monitor, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *viewer as isize);
         mail_hwnd.store(hwnd.0 as isize, Ordering::Release);
 

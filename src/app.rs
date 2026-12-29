@@ -44,6 +44,10 @@ pub enum Command {
     Fullscreen,
     /// Muestra u oculta el panel de información.
     ToggleInfo,
+    /// Muestra u oculta la tira de miniaturas.
+    ToggleStrip,
+    /// Va a una foto por su posición en la carpeta.
+    GoTo(usize),
     /// Sale de pantalla completa o cierra.
     Escape,
     Close,
@@ -85,6 +89,8 @@ pub struct App {
     pub fullscreen: bool,
     /// El panel de información está abierto.
     pub panel: bool,
+    /// La tira de miniaturas está fijada.
+    pub strip: bool,
     /// Últimos datos recibidos, que pueden ser de una foto anterior.
     info: Option<(PathBuf, Info)>,
     /// Foto cuyos datos ya se pidieron.
@@ -110,6 +116,7 @@ impl App {
             view: View::fitted((1, 1), (1.0, 1.0)),
             fullscreen: false,
             panel: false,
+            strip: false,
             info: None,
             asked: None,
             win: (1.0, 1.0),
@@ -200,6 +207,17 @@ impl App {
             Command::Fullscreen => {
                 self.fullscreen = !self.fullscreen;
                 vec![Effect::SetFullscreen(self.fullscreen)]
+            }
+            Command::ToggleStrip => {
+                self.strip = !self.strip;
+                vec![Effect::Redraw]
+            }
+            Command::GoTo(i) => {
+                let Some(f) = self.folder.as_mut().filter(|f| i < f.entries.len() && i != f.index) else {
+                    return Vec::new();
+                };
+                f.index = i;
+                self.show()
             }
             Command::ToggleInfo => {
                 self.panel = !self.panel;
@@ -800,6 +818,20 @@ mod tests {
         assert!(inspected(&a.run(Command::ToggleInfo)).is_some());
         a.run(Command::ZoomTo(1.0));
         assert_eq!(inspected(&a.on_done(Done { key: full_key(3), result: Ok(photo(6000, 6000)) })), None);
+    }
+
+    #[test]
+    fn goes_to_a_photo_of_the_strip() {
+        let mut a = app(5, &[8]);
+        a.on_done(done(5));
+        assert_eq!(wants(&a.run(Command::GoTo(2)))[0], key(2));
+        assert_eq!(a.folder.as_ref().unwrap().index, 2);
+        assert!(a.run(Command::GoTo(2)).is_empty(), "ya está en ella");
+        assert!(a.run(Command::GoTo(99)).is_empty());
+        // Una foto en la nube espera igual que al pasar con las flechas.
+        assert!(a.run(Command::GoTo(8)).contains(&Effect::WaitCloud(path(8))));
+        a.run(Command::ToggleStrip);
+        assert!(a.strip);
     }
 
     #[test]

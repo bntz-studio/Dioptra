@@ -1,14 +1,16 @@
 //! Dibuja los controles flotantes sobre la foto.
 
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::core::{HSTRING, Interface, Result, w};
+use windows::core::{HSTRING, Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::decode::Picture;
 use crate::metadata::Histogram;
 use crate::ui::{Control, Hit, Layout, Rect, ZOOM_LEVELS};
 
@@ -29,7 +31,18 @@ pub struct Overlay {
     /// Etiquetas y valores del panel de información.
     pub rows: Vec<(&'static str, String)>,
     pub histogram: Option<Histogram>,
+    pub thumbs: Vec<Thumb>,
 }
+
+/// Miniatura de la tira, en el orden de `layout.strip`.
+pub struct Thumb {
+    pub pic: Option<Arc<Picture>>,
+    pub cloud: bool,
+    pub current: bool,
+}
+
+/// Miniaturas ya copiadas a la gráfica: solo las visibles.
+pub type Uploaded = Vec<(Arc<Picture>, ID2D1Bitmap1)>;
 
 const fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -56,6 +69,7 @@ pub struct Fonts {
     pub message: IDWriteTextFormat,
     title: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    icons: IDWriteTextFormat,
 }
 
 impl Fonts {
@@ -63,9 +77,9 @@ impl Fonts {
         // SAFETY: creación de objetos sin punteros externos.
         unsafe {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let format = |size: f32| {
+            let format = |family: PCWSTR, size: f32| {
                 let f = factory.CreateTextFormat(
-                    w!("Segoe UI Variable Text"),
+                    family,
                     None,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
@@ -78,12 +92,14 @@ impl Fonts {
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 Result::Ok(f)
             };
-            let (message, title, small) = (format(14.0)?, format(12.0)?, format(12.0)?);
+            let text = w!("Segoe UI Variable Text");
+            let (message, title, small) = (format(text, 14.0)?, format(text, 12.0)?, format(text, 12.0)?);
+            let icons = format(w!("Segoe Fluent Icons"), 14.0)?;
             title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
             let dots = factory.CreateEllipsisTrimmingSign(&title)?;
             let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
             title.SetTrimming(&trim, &dots)?;
-            Ok(Fonts { factory, message, title, small })
+            Ok(Fonts { factory, message, title, small, icons })
         }
     }
 }
@@ -294,6 +310,76 @@ impl Painter<'_> {
         Ok(())
     }
 
+    unsafe fn strip(&self, uploaded: &mut Uploaded) -> Result<()> {
+        let Some(strip) = &self.o.layout.strip else {
+            uploaded.clear();
+            return Ok(());
+        };
+        let s = self.o.scale;
+        uploaded.retain(|(p, _)| self.o.thumbs.iter().filter_map(|t| t.pic.as_ref()).any(|q| Arc::ptr_eq(p, q)));
+        for ((i, r), t) in strip.thumbs.iter().zip(&self.o.thumbs) {
+            let shape = rounded(*r, 4.0 * s);
+            let bright = t.current || self.o.hover == Some(Hit::Thumb(*i));
+            unsafe {
+                if let Some(p) = &t.pic {
+                    let known = uploaded.iter().find(|(q, _)| Arc::ptr_eq(p, q)).map(|(_, b)| b.clone());
+                    let bitmap = match known {
+                        Some(b) => b,
+                        None => {
+                            let b = self.upload(p)?;
+                            uploaded.push((p.clone(), b.clone()));
+                            b
+                        }
+                    };
+                    // Llena el cuadro y recorta lo que sobra.
+                    let k = (r.w / p.w as f32).max(r.h / p.h as f32);
+                    let (dx, dy) = (r.x + (r.w - p.w as f32 * k) / 2.0, r.y + (r.h - p.h as f32 * k) / 2.0);
+                    let look = D2D1_BRUSH_PROPERTIES {
+                        opacity: if bright { 1.0 } else { 0.65 },
+                        transform: Matrix3x2 { m11: k, m12: 0.0, m21: 0.0, m22: k, m31: dx, m32: dy },
+                    };
+                    let how = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                        ..Default::default()
+                    };
+                    let brush = self.ctx.CreateBitmapBrush(&bitmap, Some(&how), Some(&look))?;
+                    self.ctx.FillRoundedRectangle(&shape, &brush);
+                } else {
+                    self.ctx.FillRoundedRectangle(&shape, self.with(&HOVER));
+                }
+                if t.cloud {
+                    let side = (22.0 * s).round();
+                    let corner = Rect { x: r.x + r.w - side, y: r.y + r.h - side, w: side, h: side };
+                    let badge = if t.pic.is_some() { corner } else { *r };
+                    if t.pic.is_some() {
+                        self.ctx.FillRoundedRectangle(&rounded(badge, 4.0 * s), self.with(&SURFACE));
+                    }
+                    self.text_in(&self.fonts.icons, "\u{E753}", badge, &ACTIVE);
+                }
+                if t.current {
+                    let line = (2.0 * s).round();
+                    let around = Rect { x: r.x - line, y: r.y - line, w: r.w + line * 2.0, h: r.h + line * 2.0 };
+                    self.ctx.DrawRoundedRectangle(&rounded(around, 6.0 * s), self.with(&ACTIVE), line, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn upload(&self, p: &Picture) -> Result<ID2D1Bitmap1> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let size = D2D_SIZE_U { width: p.w, height: p.h };
+        unsafe { self.ctx.CreateBitmap(size, Some(p.bgra.as_ptr().cast()), p.w * 4, &props) }
+    }
+
     unsafe fn info(&self) -> Result<()> {
         let Some(p) = &self.o.layout.panel else { return Ok(()) };
         let label = (76.0 * self.o.scale).round();
@@ -309,7 +395,7 @@ impl Painter<'_> {
 }
 
 /// Se llama entre `BeginDraw` y `EndDraw`, con la foto ya dibujada.
-pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts) -> Result<()> {
+pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut Uploaded) -> Result<()> {
     let l = &o.layout;
     let mut panels = vec![(l.titlebar, 0.0)];
     panels.extend(
@@ -331,6 +417,7 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts) -> Result<()> 
     let fixed = l.panel.as_ref().map(|p| (p.rect, 10.0 * o.scale));
     let chrome = panels.len();
     panels.extend(fixed);
+    panels.extend(l.strip.as_ref().map(|s| (s.rect, 0.0)));
     // SAFETY: todos los objetos pertenecen al mismo dispositivo y viven durante la llamada.
     unsafe {
         let factory = ctx.GetFactory()?;
@@ -385,6 +472,7 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts) -> Result<()> 
             p.surface(*r, *radius, image)?;
         }
         p.info()?;
+        p.strip(uploaded)?;
         if chrome == 0 {
             return Ok(());
         }

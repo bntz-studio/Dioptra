@@ -204,10 +204,15 @@ fn wic(bytes: &[u8], orientation: u16, detail: Detail, max_side: u32) -> Result<
     })
 }
 
+/// RAW con estructura TIFF, cuya vista previa se lee sin los códecs de Windows.
+pub fn is_tiff_raw(ext: &str) -> bool {
+    ["arw", "srf", "sr2", "cr2", "dng", "nef"].iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
 fn decode_from<R: Read + Seek>(mut r: R, ext: &str, detail: Detail, max_side: u32) -> Result<Picture, DecodeError> {
     let io = |e: io::Error| if e.kind() == io::ErrorKind::NotFound { DecodeError::Missing } else { DecodeError::Corrupt };
     let ext = ext.to_ascii_lowercase();
-    if matches!(ext.as_str(), "arw" | "srf" | "sr2" | "cr2" | "dng" | "nef")
+    if is_tiff_raw(&ext)
         && let Ok(info) = tiff::inspect(&mut r)
         && let Some(p) = info.preview
     {
