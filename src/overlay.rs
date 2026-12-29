@@ -28,6 +28,7 @@ pub struct Overlay {
     pub level: Option<usize>,
     pub maximized: bool,
     pub fullscreen: bool,
+    pub favorite: bool,
     /// Etiquetas y valores del panel de información.
     pub rows: Vec<(&'static str, String)>,
     pub histogram: Option<Histogram>,
@@ -131,7 +132,7 @@ fn strokes(c: Control, o: &Overlay) -> &'static [&'static [(f32, f32)]] {
             &[(6.0, 13.5), (2.5, 13.5), (2.5, 10.0)],
         ],
         Control::Info => &[&[(8.0, 7.0), (8.0, 11.5)], &[(8.0, 4.5), (8.0, 4.6)]],
-        Control::ZoomMenu => &[],
+        Control::ZoomMenu | Control::Rotate | Control::Favorite => &[],
     }
 }
 
@@ -224,6 +225,16 @@ impl Painter<'_> {
             }
             if c == Control::ZoomMenu {
                 self.text(&o.zoom, r, &ACTIVE);
+                return;
+            }
+            let glyph = match c {
+                Control::Rotate => "\u{E7AD}",
+                Control::Favorite if o.favorite => "\u{E735}",
+                Control::Favorite => "\u{E734}",
+                _ => "",
+            };
+            if !glyph.is_empty() {
+                self.text_in(&self.fonts.icons, glyph, r, &ACTIVE);
                 return;
             }
             let window = matches!(c, Control::Minimize | Control::Maximize | Control::CloseWindow);

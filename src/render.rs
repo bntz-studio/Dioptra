@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Interface, Result};
+use windows_numerics::Matrix3x2;
 
 use crate::app::Canvas;
 use crate::color::{self, Screen};
@@ -97,6 +98,19 @@ pub fn is_lost(e: &windows::core::Error) -> bool {
     [D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET].contains(&e.code())
 }
 
+/// Giro de `turns` cuartos en sentido horario alrededor de `c`.
+fn rotation(turns: u8, c: (f32, f32)) -> Matrix3x2 {
+    let (cos, sin) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][turns as usize % 4];
+    Matrix3x2 {
+        m11: cos,
+        m12: sin,
+        m21: -sin,
+        m22: cos,
+        m31: c.0 - c.0 * cos + c.1 * sin,
+        m32: c.1 - c.0 * sin - c.1 * cos,
+    }
+}
+
 impl Renderer {
     pub fn new(hwnd: HWND) -> Result<Renderer> {
         // SAFETY: `hwnd` pertenece a este hilo y vive más que el `Renderer`.
@@ -167,7 +181,7 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&mut self, canvas: &Canvas, view: &View, overlay: Option<&Overlay>) -> Result<()> {
+    pub fn draw(&mut self, canvas: &Canvas, view: &View, turns: u8, overlay: Option<&Overlay>) -> Result<()> {
         if !self.prepare()? {
             return Ok(());
         }
@@ -194,7 +208,7 @@ impl Renderer {
             self.context.Clear(Some(&BACKGROUND));
             let drawn = match canvas {
                 Canvas::Photo(_) => {
-                    self.draw_photo(view);
+                    self.draw_photo(view, turns);
                     Ok(())
                 }
                 Canvas::Message(m) => self.draw_text(m),
@@ -222,9 +236,15 @@ impl Renderer {
         Ok(())
     }
 
-    unsafe fn draw_photo(&self, view: &View) {
+    unsafe fn draw_photo(&self, view: &View, turns: u8) {
         let Some((p, bitmap)) = &self.photo else { return };
-        let (x, y, w, h) = view.rect((p.full_w, p.full_h), (self.size.0 as f32, self.size.1 as f32));
+        let turned = turns % 2 == 1;
+        let full = if turned { (p.full_h, p.full_w) } else { (p.full_w, p.full_h) };
+        let (x, y, w, h) = view.rect(full, (self.size.0 as f32, self.size.1 as f32));
+        let center = (x + w / 2.0, y + h / 2.0);
+        // Se dibuja sin girar alrededor del mismo centro y se gira el conjunto.
+        let (w, h) = if turned { (h, w) } else { (w, h) };
+        let (x, y) = (center.0 - w / 2.0, center.1 - h / 2.0);
         let to = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
         // Al reducir se promedian píxeles; muy ampliada se ven los píxeles reales.
         let scale = w / p.w as f32;
@@ -235,7 +255,11 @@ impl Renderer {
         } else {
             D2D1_INTERPOLATION_MODE_LINEAR
         };
-        unsafe { self.context.DrawBitmap(bitmap, Some(&to), 1.0, mode, None, None) };
+        unsafe {
+            self.context.SetTransform(&rotation(turns, center));
+            self.context.DrawBitmap(bitmap, Some(&to), 1.0, mode, None, None);
+            self.context.SetTransform(&Matrix3x2::identity());
+        }
     }
 
     fn load_fonts(&mut self) -> Result<()> {
@@ -264,5 +288,21 @@ impl Renderer {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quarter_turns_are_clockwise() {
+        let c = (10.0, 20.0);
+        // Un punto a la derecha del centro baja, pasa a la izquierda y sube.
+        for (turns, expected) in [(0, (13.0, 21.0)), (1, (9.0, 23.0)), (2, (7.0, 19.0)), (3, (11.0, 17.0))] {
+            let m = rotation(turns, c);
+            let (x, y) = (13.0, 21.0);
+            assert_eq!((x * m.m11 + y * m.m21 + m.m31, x * m.m12 + y * m.m22 + m.m32), expected, "{turns}");
+        }
     }
 }

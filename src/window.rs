@@ -31,6 +31,7 @@ use crate::folder::{Entry, Folder};
 use crate::metadata::{self, Info};
 use crate::overlay::{Overlay, Thumb};
 use crate::render::{Renderer, is_lost};
+use crate::store::Store;
 use crate::text;
 use crate::thumbs::{Thumbs, thumbnail};
 use crate::ui::{self, Control, Hit, Layout, Press, Ui, ZOOM_LEVELS};
@@ -100,6 +101,7 @@ struct Viewer {
     app: App,
     pool: Pool,
     info: Pool<InfoJob>,
+    saver: Pool<Store>,
     thumbs: Thumbs,
     thumb_pool: Pool<(Entry, u32)>,
     /// Últimas miniaturas pedidas.
@@ -213,6 +215,7 @@ impl Viewer {
             level,
             maximized,
             fullscreen: app.fullscreen,
+            favorite: app.current_path().is_some_and(|p| app.store.favorite(p)),
             rows: app.info().map(ui::info_rows).unwrap_or_default(),
             histogram: app.info().map(|i| i.histogram.clone()),
         }
@@ -259,6 +262,7 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
                 unsafe { SetTimer(Some(hwnd), TIMER_CLOUD, CLOUD_WAIT_MS, None) };
             }
             Effect::Inspect(path, pic) => drop(with(hwnd, |v| v.info.set_wanted(vec![InfoJob { path, pic }]))),
+            Effect::Save => drop(with(hwnd, |v| v.saver.set_wanted(vec![v.app.store.clone()]))),
             Effect::Animate => invalidate(hwnd),
             Effect::SetFullscreen(on) => set_fullscreen(hwnd, on),
             Effect::Redraw => {
@@ -424,6 +428,8 @@ fn release(hwnd: HWND, p: Point) {
             Control::ZoomOut => Command::ZoomOut,
             Control::ZoomIn => Command::ZoomIn,
             Control::Fullscreen => Command::Fullscreen,
+            Control::Rotate => Command::Rotate,
+            Control::Favorite => Command::Favorite,
             Control::Info => Command::ToggleInfo,
         },
     };
@@ -458,7 +464,7 @@ fn paint(hwnd: HWND) {
             }
             let Some(r) = v.renderer.as_mut() else { return };
             r.set_screen(&v.screen);
-            match r.draw(&v.app.canvas, &v.app.view, overlay.as_ref()) {
+            match r.draw(&v.app.canvas, &v.app.view, v.app.turns(), overlay.as_ref()) {
                 Err(e) if is_lost(&e) => v.renderer = None,
                 _ => break,
             }
@@ -826,6 +832,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                     VK_F | VK_F11 if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Fullscreen),
+                    VK_R if !ctrl => send(hwnd, Command::Rotate),
+                    VK_S if !ctrl && lp.0 & KEY_REPEAT == 0 => {
+                        // Los controles muestran la estrella como respuesta.
+                        with(hwnd, |v| v.ui.fader.activity(Instant::now()));
+                        send(hwnd, Command::Favorite);
+                        arm_ui_timer(hwnd);
+                    }
                     VK_T if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleStrip),
                     VK_I if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleInfo),
                     VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
@@ -902,6 +915,11 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             |(e, side): &(Entry, u32)| thumbnail(e, *side).map(Arc::new),
             move |(e, _), r| to.send(Event::Thumb(e, r.flatten())),
         );
+        let store = std::thread::spawn(|| match std::env::var_os("LOCALAPPDATA") {
+            Some(dir) => Store::load(PathBuf::from(dir).join("Visor").join("visor.json")),
+            None => Store::default(),
+        });
+        let saver = Pool::start(1, false, |s: &Store| s.save().is_ok(), |_, _| {});
         let mut app = App::new(fit);
         // La foto se empieza a decodificar antes de crear la ventana.
         let mut start = Vec::new();
@@ -941,9 +959,11 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             Some(instance),
             None,
         )?;
+        // Se lee mientras se crea la ventana y se decodifica la foto.
+        app.set_store(store.join().unwrap_or_default());
         let bench = bench.then(Bench::default);
         let mail_hwnd = mail.hwnd.clone();
-        let viewer = Box::new(RefCell::new(Viewer { app, pool, info, thumbs: Thumbs::default(), thumb_pool, thumbs_asked: Vec::new(), screen: None, monitor, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
+        let viewer = Box::new(RefCell::new(Viewer { app, pool, info, saver, thumbs: Thumbs::default(), thumb_pool, thumbs_asked: Vec::new(), screen: None, monitor, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *viewer as isize);
         mail_hwnd.store(hwnd.0 as isize, Ordering::Release);
 
@@ -978,6 +998,8 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Los últimos cambios no pueden depender de un hilo que termina con el programa.
+        let _ = viewer.borrow().app.store.save();
         drop(viewer);
     }
     Ok(())

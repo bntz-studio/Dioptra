@@ -1,7 +1,7 @@
 //! Estado del visor. No llama a Windows: devuelve efectos que ejecuta la ventana.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,7 @@ use crate::cache::{Cache, Key, wanted};
 use crate::decode::{DecodeError, Detail, Picture};
 use crate::folder::{Folder, same_path};
 use crate::metadata::Info;
+use crate::store::Store;
 use crate::text;
 use crate::view::View;
 use crate::worker::Done;
@@ -44,6 +45,9 @@ pub enum Command {
     Fullscreen,
     /// Muestra u oculta el panel de información.
     ToggleInfo,
+    /// Gira la vista 90° en sentido horario. No cambia el archivo.
+    Rotate,
+    Favorite,
     /// Muestra u oculta la tira de miniaturas.
     ToggleStrip,
     /// Va a una foto por su posición en la carpeta.
@@ -60,6 +64,8 @@ pub enum Effect {
     Refresh,
     WaitCloud(PathBuf),
     Redraw,
+    /// Cambiaron los ajustes: hay que guardarlos.
+    Save,
     /// Hay que leer los datos de esta foto. Responde con `on_info`.
     Inspect(PathBuf, Arc<Picture>),
     /// Hay que llamar a `tick` en cada fotograma.
@@ -87,6 +93,7 @@ pub struct App {
     pub canvas: Canvas,
     pub view: View,
     pub fullscreen: bool,
+    pub store: Store,
     /// El panel de información está abierto.
     pub panel: bool,
     /// La tira de miniaturas está fijada.
@@ -115,6 +122,7 @@ impl App {
             canvas: Canvas::Empty,
             view: View::fitted((1, 1), (1.0, 1.0)),
             fullscreen: false,
+            store: Store::default(),
             panel: false,
             strip: false,
             info: None,
@@ -135,7 +143,10 @@ impl App {
 
     /// La foto `delta` posiciones más allá está lista para mostrarse al instante.
     pub fn is_ready(&self, delta: isize) -> bool {
-        self.neighbor(delta).is_some_and(|p| self.cache.get(&Key { path: p, detail: self.fit }).is_some())
+        self.neighbor(delta).is_some_and(|path| {
+            let detail = self.fit_for(&path);
+            self.cache.get(&Key { path, detail }).is_some()
+        })
     }
 
     /// No quedan fotos por delante.
@@ -161,7 +172,7 @@ impl App {
                 self.info = None;
                 self.accepted = Some(path.clone());
                 self.opening = Some(path.clone());
-                let key = Key { path: path.clone(), detail: self.fit };
+                let key = Key { path: path.clone(), detail: self.fit_for(&path) };
                 vec![Effect::SetWanted(vec![key]), Effect::List(path), Effect::Redraw]
             }
             Command::Listed(path, result) => {
@@ -208,9 +219,24 @@ impl App {
                 self.fullscreen = !self.fullscreen;
                 vec![Effect::SetFullscreen(self.fullscreen)]
             }
+            Command::Rotate => {
+                let (Some(k), true) = (&self.shown, self.photo_size().is_some()) else { return Vec::new() };
+                self.store.rotate(&k.path);
+                self.zooming = None;
+                self.refit();
+                let mut effects = self.request();
+                effects.extend([Effect::Redraw, Effect::Save]);
+                effects
+            }
+            Command::Favorite => {
+                let (Some(k), true) = (&self.shown, self.photo_size().is_some()) else { return Vec::new() };
+                self.store.toggle_favorite(&k.path);
+                vec![Effect::Save, Effect::Redraw]
+            }
             Command::ToggleStrip => {
                 self.strip = !self.strip;
-                vec![Effect::Redraw]
+                self.store.set_strip_visible(self.strip);
+                vec![Effect::Redraw, Effect::Save]
             }
             Command::GoTo(i) => {
                 let Some(f) = self.folder.as_mut().filter(|f| i < f.entries.len() && i != f.index) else {
@@ -221,7 +247,8 @@ impl App {
             }
             Command::ToggleInfo => {
                 self.panel = !self.panel;
-                let mut effects = vec![Effect::Redraw];
+                self.store.set_info_visible(self.panel);
+                let mut effects = vec![Effect::Redraw, Effect::Save];
                 effects.extend(self.inspect());
                 effects
             }
@@ -234,8 +261,35 @@ impl App {
         (self.win.0 / 2.0, self.win.1 / 2.0)
     }
 
+    /// Cuartos de vuelta de la foto visible.
+    pub fn turns(&self) -> u8 {
+        self.shown.as_ref().map_or(0, |k| self.store.rotation(&k.path))
+    }
+
+    /// Tamaño de pantalla en la orientación del archivo: girada, los lados se intercambian.
+    fn fit_for(&self, path: &Path) -> Detail {
+        match self.fit {
+            Detail::Fit { w, h } if self.store.rotation(path) % 2 == 1 => Detail::Fit { w: h, h: w },
+            d => d,
+        }
+    }
+
+    fn refit(&mut self) {
+        if let Some(img) = self.photo_size() {
+            self.view = View::fitted(img, self.win);
+        }
+    }
+
+    pub fn set_store(&mut self, store: Store) {
+        self.panel = store.info_visible();
+        self.strip = store.strip_visible();
+        self.store = store;
+    }
+
+    /// Tamaño original de la foto tal como se ve, ya girada.
     pub fn photo_size(&self) -> Option<(u32, u32)> {
-        if let Canvas::Photo(p) = &self.canvas { Some((p.full_w, p.full_h)) } else { None }
+        let Canvas::Photo(p) = &self.canvas else { return None };
+        Some(if self.turns() % 2 == 1 { (p.full_h, p.full_w) } else { (p.full_w, p.full_h) })
     }
 
     /// Zoom al que se dirige la animación, o el actual.
@@ -276,19 +330,23 @@ impl App {
     /// Pone una foto en el lienzo. Si es otra versión de la misma, conserva la vista.
     fn place(&mut self, key: Key, pic: Arc<Picture>) {
         let same = self.shown.as_ref().is_some_and(|k| k.path == key.path);
-        if !same {
-            self.zooming = None;
-            self.view = View::fitted((pic.full_w, pic.full_h), self.win);
-        }
         self.shown = Some(key);
         self.canvas = Canvas::Photo(pic);
+        if !same {
+            self.zooming = None;
+            self.refit();
+        }
     }
 
     /// El zoom necesita más píxeles de los cargados, o ya se está mostrando la foto completa.
     fn needs_full(&self) -> bool {
-        let Canvas::Photo(p) = &self.canvas else { return false };
-        self.shown.as_ref().is_some_and(|k| k.detail == Detail::Full)
-            || (p.w < p.full_w && self.zoom_target().min(1.0) * p.full_w as f32 > p.w as f32 + 1.0)
+        let (Canvas::Photo(p), Some(k), Some(img)) = (&self.canvas, &self.shown, self.photo_size()) else {
+            return false;
+        };
+        // Recién girada, ya viene en camino la versión a la medida de la pantalla.
+        let coming = k.detail != self.fit_for(&k.path) && self.zoom_target() <= View::fit_zoom(img, self.win);
+        k.detail == Detail::Full
+            || !coming && (p.w < p.full_w && self.zoom_target().min(1.0) * p.full_w as f32 > p.w as f32 + 1.0)
     }
 
     fn step(&mut self, delta: isize) -> Vec<Effect> {
@@ -317,7 +375,7 @@ impl App {
             self.shown = None;
             return vec![Effect::SetWanted(Vec::new()), Effect::Redraw];
         };
-        let key = Key { path: entry.path.clone(), detail: self.fit };
+        let key = Key { path: entry.path.clone(), detail: self.fit_for(&entry.path) };
         let cloud = entry.cloud_only;
         let mut effects = Vec::new();
         self.shown = None;
@@ -344,13 +402,13 @@ impl App {
     fn wanted(&self) -> Vec<Key> {
         match (&self.opening, &self.folder) {
             (Some(p), _) => {
-                let mut keys = vec![Key { path: p.clone(), detail: self.fit }];
+                let mut keys = vec![Key { path: p.clone(), detail: self.fit_for(p) }];
                 if self.needs_full() {
                     keys.push(Key { path: p.clone(), detail: Detail::Full });
                 }
                 keys
             }
-            (None, Some(f)) => wanted(&f.entries, f.index, self.fit, self.needs_full()),
+            (None, Some(f)) => wanted(&f.entries, f.index, |p| self.fit_for(p), self.needs_full()),
             _ => Vec::new(),
         }
     }
@@ -410,7 +468,9 @@ impl App {
                     e.cloud_only = false;
                 }
                 let full_shown = self.shown.as_ref().is_some_and(|k| k.detail == Detail::Full);
-                if full_shown && done.key.detail != Detail::Full {
+                // Medida de antes de girar la foto.
+                let outdated = self.shown.is_some() && done.key.detail != self.fit_for(&done.key.path);
+                if done.key.detail != Detail::Full && (full_shown || outdated) {
                     return Vec::new();
                 }
                 self.place(done.key, pic);
@@ -832,6 +892,75 @@ mod tests {
         assert!(a.run(Command::GoTo(8)).contains(&Effect::WaitCloud(path(8))));
         a.run(Command::ToggleStrip);
         assert!(a.strip);
+    }
+
+    fn turned() -> Detail {
+        Detail::Fit { w: 1200, h: 1920 }
+    }
+
+    #[test]
+    fn rotating_swaps_the_size_and_fits_again() {
+        let mut a = zoomable();
+        a.run(Command::ZoomTo(1.0));
+        settle(&mut a);
+        let e = a.run(Command::Rotate);
+        assert!(e.contains(&Effect::Save) && e.contains(&Effect::Redraw));
+        assert_eq!((a.turns(), a.photo_size()), (1, Some((4000, 6000))));
+        assert!(a.view.fit);
+        assert_eq!(a.view.zoom, View::fit_zoom((4000, 6000), WIN));
+        // Se decodifica a la medida de la pantalla girada, no completa.
+        assert_eq!(wants(&e)[0], Key { path: path(3), detail: turned() });
+        assert!(wants(&e).iter().all(|k| k.detail != Detail::Full));
+        for _ in 0..3 {
+            a.run(Command::Rotate);
+        }
+        assert_eq!((a.turns(), a.photo_size()), (0, Some((6000, 4000))));
+    }
+
+    #[test]
+    fn rotation_is_remembered_per_photo() {
+        let mut a = zoomable();
+        a.run(Command::Rotate);
+        a.run(Command::Next);
+        a.on_done(Done { key: key(4), result: Ok(photo(6000, 1500)) });
+        assert_eq!((a.turns(), a.photo_size()), (0, Some((6000, 4000))));
+        let e = a.run(Command::Prev);
+        a.on_done(Done { key: Key { path: path(3), detail: turned() }, result: Ok(photo(6000, 1500)) });
+        assert_eq!((a.turns(), a.photo_size()), (1, Some((4000, 6000))), "{e:?}");
+        assert_eq!(a.view.zoom, View::fit_zoom((4000, 6000), WIN));
+    }
+
+    #[test]
+    fn sharper_version_after_rotating_keeps_the_view() {
+        let mut a = zoomable();
+        a.run(Command::Rotate);
+        a.run(Command::ZoomTo(1.0));
+        settle(&mut a);
+        let view = a.view.clone();
+        a.on_done(Done { key: Key { path: path(3), detail: turned() }, result: Ok(photo(6000, 1700)) });
+        assert_eq!(a.view, view);
+        // Un resultado tardío de la orientación anterior no empeora la foto.
+        a.on_done(Done { key: key(3), result: Ok(photo(6000, 1500)) });
+        assert!(matches!(&a.canvas, Canvas::Photo(p) if p.w == 1700));
+    }
+
+    #[test]
+    fn favorite_needs_a_photo() {
+        let mut a = zoomable();
+        assert_eq!(a.run(Command::Favorite), [Effect::Save, Effect::Redraw]);
+        assert!(a.store.favorite(&path(3)));
+        let mut empty = App::new(FIT);
+        assert!(empty.run(Command::Favorite).is_empty() && empty.run(Command::Rotate).is_empty());
+    }
+
+    #[test]
+    fn panels_open_as_they_were_left() {
+        let mut a = zoomable();
+        assert!(a.run(Command::ToggleInfo).contains(&Effect::Save));
+        assert!(a.run(Command::ToggleStrip).contains(&Effect::Save));
+        let mut b = App::new(FIT);
+        b.set_store(a.store.clone());
+        assert!(b.panel && b.strip);
     }
 
     #[test]

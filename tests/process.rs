@@ -22,6 +22,7 @@ fn opens_steps_and_exits_promptly() {
         std::fs::write(dir.join(format!("{i}.bmp")), bmp(1600, 1200)).unwrap();
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_visor"))
+        .env("LOCALAPPDATA", &dir)
         .arg("--bench")
         .arg(dir.join("0.bmp"))
         .stdout(Stdio::piped())
@@ -56,7 +57,7 @@ fn closing_an_idle_viewer_is_clean() {
     // `cargo` los desactiva y el fallo pasaría inadvertido: el código de salida es 0 igualmente.
     // SAFETY: solo cambia un ajuste de este proceso de prueba y sus hijos.
     unsafe { SetErrorMode(THREAD_ERROR_MODE(0)) };
-    let mut child = Command::new(env!("CARGO_BIN_EXE_visor")).arg(&path).spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_visor")).env("LOCALAPPDATA", std::env::temp_dir().join("visor-idle-datos")).arg(&path).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     // SAFETY: solo se escribe a la ventana del proceso creado aquí.
     unsafe {

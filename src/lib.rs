@@ -13,3 +13,4 @@ pub mod overlay;
 pub mod color;
 pub mod metadata;
 pub mod thumbs;
+pub mod store;

@@ -1,6 +1,6 @@
 //! Qué fotos hacen falta y cuáles se conservan en memoria.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::decode::{Detail, Picture};
@@ -13,15 +13,16 @@ pub struct Key {
 }
 
 /// Claves en orden de prioridad: la actual, siguiente, anterior y la segunda siguiente.
+/// `fit` da el tamaño de pantalla para cada foto, que depende de su giro.
 /// Las vecinas que solo están en la nube se omiten para no descargarlas.
-pub fn wanted(entries: &[Entry], index: usize, fit: Detail, zoomed: bool) -> Vec<Key> {
+pub fn wanted(entries: &[Entry], index: usize, fit: impl Fn(&Path) -> Detail, zoomed: bool) -> Vec<Key> {
     let mut keys = Vec::new();
     for delta in [0, 1, -1, 2] {
         let Some(e) = index.checked_add_signed(delta).and_then(|i| entries.get(i)) else { continue };
         if delta != 0 && e.cloud_only {
             continue;
         }
-        keys.push(Key { path: e.path.clone(), detail: fit });
+        keys.push(Key { path: e.path.clone(), detail: fit(&e.path) });
         if delta == 0 && zoomed {
             keys.push(Key { path: e.path.clone(), detail: Detail::Full });
         }
@@ -93,11 +94,11 @@ mod tests {
     #[test]
     fn wanted_order() {
         let e = entries(10, &[]);
-        assert_eq!(wanted(&e, 5, FIT, false), fits(&[5, 6, 4, 7]));
-        assert_eq!(wanted(&e, 0, FIT, false), fits(&[0, 1, 2]));
-        assert_eq!(wanted(&e, 9, FIT, false), fits(&[9, 8]));
-        assert_eq!(wanted(&[], 0, FIT, false), []);
-        let z = wanted(&e, 5, FIT, true);
+        assert_eq!(wanted(&e, 5, |_| FIT, false), fits(&[5, 6, 4, 7]));
+        assert_eq!(wanted(&e, 0, |_| FIT, false), fits(&[0, 1, 2]));
+        assert_eq!(wanted(&e, 9, |_| FIT, false), fits(&[9, 8]));
+        assert_eq!(wanted(&[], 0, |_| FIT, false), []);
+        let z = wanted(&e, 5, |_| FIT, true);
         assert_eq!(z[..3], [key(5, FIT), key(5, Detail::Full), key(6, FIT)]);
         assert_eq!(z.len(), 5);
     }
@@ -105,7 +106,7 @@ mod tests {
     #[test]
     fn never_prefetches_cloud() {
         let e = entries(10, &[4, 5, 6]);
-        assert_eq!(wanted(&e, 5, FIT, false), fits(&[5, 7]));
+        assert_eq!(wanted(&e, 5, |_| FIT, false), fits(&[5, 7]));
     }
 
     #[test]

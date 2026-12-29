@@ -41,6 +41,8 @@ pub enum Control {
     ZoomOut,
     ZoomMenu,
     ZoomIn,
+    Rotate,
+    Favorite,
     Fullscreen,
     Info,
 }
@@ -107,8 +109,10 @@ pub fn layout(win: Point, scale: f32) -> Layout {
         Some((Control::ZoomMenu, 64.0)),
         Some((Control::ZoomIn, 36.0)),
         None,
-        Some((Control::Info, 36.0)),
+        Some((Control::Rotate, 36.0)),
+        Some((Control::Favorite, 36.0)),
         Some((Control::Fullscreen, 36.0)),
+        Some((Control::Info, 36.0)),
     ];
     let (pad, gap) = (px(4.0), px(9.0));
     let width = dock_items.iter().map(|i| i.map_or(gap, |(_, w)| px(w))).sum::<f32>() + pad * 2.0;
@@ -181,7 +185,9 @@ impl Layout {
         let px = |v: f32| (v * scale).round();
         let (w, pad, row, chart) = (px(280.0), px(14.0), px(22.0), px(72.0));
         let (x, y) = (self.titlebar.w - px(16.0) - w, self.titlebar.h + px(8.0));
-        let bottom = self.dock.y.min(self.counter.y) - px(8.0);
+        // El contador solo estorba si llega hasta el panel.
+        let above = if self.counter.x + self.counter.w > x { self.counter.y } else { self.dock.y };
+        let bottom = self.dock.y.min(above) - px(8.0);
         let first = y + pad + chart + px(10.0);
         let count = count.min(((bottom - pad - first) / row).max(0.0) as usize);
         let inner = Rect { x: x + pad, y: y + pad, w: w - pad * 2.0, h: chart };
@@ -411,7 +417,7 @@ mod tests {
                 let of = |c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
                 let window: Vec<Rect> = [Control::Minimize, Control::Maximize, Control::CloseWindow].map(of).into();
                 let dock: Vec<Rect> =
-                    [Control::ZoomOut, Control::ZoomMenu, Control::ZoomIn, Control::Info, Control::Fullscreen].map(of).into();
+                    [Control::ZoomOut, Control::ZoomMenu, Control::ZoomIn, Control::Rotate, Control::Favorite, Control::Info, Control::Fullscreen].map(of).into();
                 let free = [l.titlebar, l.dock, l.counter, of(Control::Prev), of(Control::Next)];
                 for group in [&window[..], &dock[..], &free[..]] {
                     for (i, a) in group.iter().enumerate() {

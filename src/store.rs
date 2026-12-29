@@ -1,0 +1,282 @@
+//! Favoritos, rotaciones y ajustes, en un JSON del usuario. Nunca toca las fotos.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Data {
+    favorites: BTreeSet<String>,
+    /// Cuartos de vuelta en sentido horario: 1 a 3.
+    rotations: BTreeMap<String, u8>,
+    info: bool,
+    strip: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Store {
+    data: Data,
+    /// `None`: solo en memoria.
+    file: Option<PathBuf>,
+    /// El archivo existe pero no se pudo leer: escribirlo borraría lo guardado.
+    unreadable: bool,
+    version: u64,
+    /// Última versión escrita, compartida entre copias.
+    saved: Arc<Mutex<u64>>,
+}
+
+impl PartialEq for Store {
+    fn eq(&self, o: &Store) -> bool {
+        self.version == o.version
+    }
+}
+
+fn key(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+impl Store {
+    pub fn load(file: PathBuf) -> Store {
+        let mut s = Store::default();
+        match std::fs::read(&file) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(data) => s.data = data,
+                // Se aparta en lugar de perderlo.
+                Err(_) => s.unreadable = std::fs::rename(&file, with_suffix(&file, ".bak")).is_err(),
+            },
+            Err(e) => s.unreadable = e.kind() != io::ErrorKind::NotFound,
+        }
+        s.file = Some(file);
+        s
+    }
+
+    pub fn favorite(&self, p: &Path) -> bool {
+        self.data.favorites.contains(&key(p))
+    }
+
+    pub fn toggle_favorite(&mut self, p: &Path) -> bool {
+        self.version += 1;
+        let k = key(p);
+        if self.data.favorites.remove(&k) {
+            return false;
+        }
+        self.data.favorites.insert(k)
+    }
+
+    /// Cuartos de vuelta en sentido horario, de 0 a 3.
+    pub fn rotation(&self, p: &Path) -> u8 {
+        if self.data.rotations.is_empty() {
+            return 0;
+        }
+        self.data.rotations.get(&key(p)).map_or(0, |t| t % 4)
+    }
+
+    pub fn rotate(&mut self, p: &Path) -> u8 {
+        self.version += 1;
+        let turns = (self.rotation(p) + 1) % 4;
+        if turns == 0 {
+            self.data.rotations.remove(&key(p));
+        } else {
+            self.data.rotations.insert(key(p), turns);
+        }
+        turns
+    }
+
+    /// Olvida una foto eliminada.
+    pub fn forget(&mut self, p: &Path) {
+        let k = key(p);
+        let known = self.data.favorites.remove(&k) | self.data.rotations.remove(&k).is_some();
+        self.version += known as u64;
+    }
+
+    pub fn info_visible(&self) -> bool {
+        self.data.info
+    }
+
+    pub fn set_info_visible(&mut self, v: bool) {
+        self.version += 1;
+        self.data.info = v;
+    }
+
+    pub fn strip_visible(&self) -> bool {
+        self.data.strip
+    }
+
+    pub fn set_strip_visible(&mut self, v: bool) {
+        self.version += 1;
+        self.data.strip = v;
+    }
+
+    /// Escribe un temporal y lo pone en lugar del archivo, para no dejarlo nunca a medias.
+    pub fn save(&self) -> io::Result<()> {
+        let Some(file) = &self.file else { return Ok(()) };
+        let mut saved = self.saved.lock().unwrap();
+        if self.version <= *saved {
+            return Ok(());
+        }
+        if self.unreadable {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let temp = with_suffix(file, ".tmp");
+        let mut f = std::fs::File::create(&temp)?;
+        f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&temp, file)?;
+        *saved = self.version;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// Carpeta temporal propia de cada prueba.
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let dir = std::env::temp_dir().join(format!("visor-store-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+        fn file(&self) -> PathBuf {
+            self.0.join("visor.json")
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    const A: &str = "C:/Fotos/Ñandú 📷.CR2";
+
+    #[test]
+    fn round_trip() {
+        let t = Temp::new("round");
+        let file = t.0.join("nueva").join("visor.json");
+        let mut s = Store::load(file.clone());
+        assert!(!s.favorite(A.as_ref()) && s.rotation(A.as_ref()) == 0 && !s.info_visible());
+        assert!(s.toggle_favorite(A.as_ref()));
+        assert_eq!(s.rotate(A.as_ref()), 1);
+        s.set_info_visible(true);
+        s.set_strip_visible(true);
+        s.save().unwrap();
+        let s = Store::load(file);
+        assert!(s.favorite(A.as_ref()) && s.info_visible() && s.strip_visible());
+        assert_eq!(s.rotation(A.as_ref()), 1);
+        assert!(!s.favorite("C:/Fotos/otra.jpg".as_ref()));
+    }
+
+    #[test]
+    fn four_rotations_is_zero() {
+        let mut s = Store::default();
+        let turns: Vec<u8> = (0..4).map(|_| s.rotate(A.as_ref())).collect();
+        assert_eq!(turns, [1, 2, 3, 0]);
+        assert!(s.data.rotations.is_empty());
+    }
+
+    #[test]
+    fn paths_ignore_case() {
+        let mut s = Store::default();
+        s.toggle_favorite(A.as_ref());
+        assert!(s.favorite("c:/fotos/ñandú 📷.cr2".as_ref()));
+        assert!(!s.toggle_favorite("C:/FOTOS/ÑANDÚ 📷.CR2".as_ref()));
+        assert!(s.data.favorites.is_empty());
+    }
+
+    #[test]
+    fn corrupt_file_is_kept_as_bak_and_defaults_load() {
+        let t = Temp::new("corrupt");
+        fs::write(t.file(), "{roto").unwrap();
+        let mut s = Store::load(t.file());
+        assert!(!s.info_visible());
+        assert_eq!(fs::read_to_string(t.0.join("visor.json.bak")).unwrap(), "{roto");
+        s.set_info_visible(true);
+        s.save().unwrap();
+        assert!(Store::load(t.file()).info_visible());
+    }
+
+    #[test]
+    fn older_files_load_with_defaults() {
+        let t = Temp::new("older");
+        fs::write(t.file(), r#"{"rotations":{"c:/a.jpg":2,"c:/b.jpg":9},"futuro":1}"#).unwrap();
+        let s = Store::load(t.file());
+        assert_eq!(s.rotation("c:/a.jpg".as_ref()), 2);
+        assert_eq!(s.rotation("c:/b.jpg".as_ref()), 1, "siempre entre 0 y 3");
+    }
+
+    #[test]
+    fn failed_save_keeps_previous_file() {
+        let t = Temp::new("failed");
+        let mut s = Store::load(t.file());
+        s.toggle_favorite(A.as_ref());
+        s.save().unwrap();
+        let before = fs::read(t.file()).unwrap();
+        // Una carpeta con el nombre del temporal impide escribirlo.
+        fs::create_dir(t.0.join("visor.json.tmp")).unwrap();
+        s.toggle_favorite("C:/b.jpg".as_ref());
+        assert!(s.save().is_err());
+        assert_eq!(fs::read(t.file()).unwrap(), before);
+    }
+
+    #[test]
+    fn unreadable_file_is_never_overwritten() {
+        let t = Temp::new("unreadable");
+        // Leer una carpeta falla, pero existe.
+        fs::create_dir(t.file()).unwrap();
+        let mut s = Store::load(t.file());
+        s.toggle_favorite(A.as_ref());
+        assert!(s.save().is_err());
+        assert!(t.file().is_dir());
+    }
+
+    #[test]
+    fn an_older_copy_never_replaces_a_newer_one() {
+        let t = Temp::new("order");
+        let mut s = Store::load(t.file());
+        s.toggle_favorite(A.as_ref());
+        let old = s.clone();
+        s.set_info_visible(true);
+        s.save().unwrap();
+        old.save().unwrap();
+        assert!(Store::load(t.file()).info_visible());
+    }
+
+    #[test]
+    fn original_bytes_unchanged_after_rotate() {
+        let t = Temp::new("original");
+        let photo = t.0.join("a.jpg");
+        fs::write(&photo, [1, 2, 3, 4]).unwrap();
+        let before = fs::metadata(&photo).unwrap().modified().unwrap();
+        let mut s = Store::load(t.file());
+        s.rotate(&photo);
+        s.toggle_favorite(&photo);
+        s.save().unwrap();
+        assert_eq!(fs::read(&photo).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(fs::metadata(&photo).unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn forget_removes_everything() {
+        let mut s = Store::default();
+        s.toggle_favorite(A.as_ref());
+        s.rotate(A.as_ref());
+        s.forget(A.as_ref());
+        assert_eq!(s.data, Data::default());
+    }
+}
