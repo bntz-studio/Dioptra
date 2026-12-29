@@ -35,3 +35,16 @@ Desde que se crea el proceso hasta que la foto está en pantalla, con el archivo
 | HEIC 12 MP | 3 | 899 ms | 899 ms | 2.2 ms | 7.6 ms | 556 MB | 625 MB |
 
 Ejecutable: 0.46 MB.
+
+## Etapa 2, con controles visibles (2026-12-29)
+
+Siete repeticiones por archivo, mismo método que la puerta 1.
+
+| Archivo | Abrir | Peor | Paso | Peor | Memoria |
+|---|---|---|---|---|---|
+| JPEG 25 MP | 219 ms | 237 ms | 4.9 ms | 25.4 ms | 222 MB |
+| CR2 24 MP | 187 ms | 199 ms | 4 ms | 12.4 ms | 161 MB |
+| ARW 33 MP | 229 ms | 253 ms | 5.4 ms | 8.5 ms | 214 MB |
+| DNG Galaxy S25 | 246 ms | 284 ms | 4.8 ms | 12.4 ms | 193 MB |
+
+Memoria con un CR2: 109 MB ajustada, 388 MB ampliada y 112 MB al pasar a la siguiente. Ejecutable: 509952 bytes.
