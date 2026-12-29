@@ -54,7 +54,7 @@ enum Event {
     Done(Done),
     Listed(PathBuf, io::Result<Folder>),
     Refreshed(Folder),
-    Info(PathBuf, Info),
+    Info(PathBuf, Box<Info>),
     Screen(Screen),
     Thumb(Entry, Option<Arc<Picture>>),
 }
@@ -564,7 +564,7 @@ fn drain(hwnd: HWND) {
             Event::Listed(p, r) => send(hwnd, Command::Listed(p, r)),
             Event::Refreshed(f) => send(hwnd, Command::Refreshed(f)),
             Event::Info(p, i) => {
-                if let Some(effects) = with(hwnd, |v| v.app.on_info(p, i)) {
+                if let Some(effects) = with(hwnd, |v| v.app.on_info(p, *i)) {
                     perform(hwnd, effects);
                 }
             }
@@ -893,7 +893,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             1,
             true,
             |j: &InfoJob| metadata::inspect(&j.path, &j.pic),
-            move |j, r| r.into_iter().for_each(|i| to.send(Event::Info(j.path.clone(), i))),
+            move |j, r| r.into_iter().for_each(|i| to.send(Event::Info(j.path.clone(), Box::new(i)))),
         );
         let to = mail.clone();
         let thumb_pool = Pool::start(

@@ -48,3 +48,18 @@ Siete repeticiones por archivo, mismo método que la puerta 1.
 | DNG Galaxy S25 | 246 ms | 284 ms | 4.8 ms | 12.4 ms | 193 MB |
 
 Memoria con un CR2: 109 MB ajustada, 388 MB ampliada y 112 MB al pasar a la siguiente. Ejecutable: 509952 bytes.
+
+## Etapa 3, con conversión de color (2026-12-29)
+
+Cinco repeticiones por archivo, mismo método que la puerta 1.
+
+| Archivo | Abrir | Peor | Paso | Peor | Memoria |
+|---|---|---|---|---|---|
+| JPEG 25 MP | 189 ms | 238 ms | 5.4 ms | 31.6 ms | 228 MB |
+| JPEG Adobe RGB | 290 ms | 307 ms | 10 ms | 21.1 ms | 200 MB |
+| CR2 24 MP | 155 ms | 169 ms | 4.8 ms | 20.6 ms | 161 MB |
+| ARW 33 MP | 196 ms | 206 ms | 5.4 ms | 8.5 ms | 214 MB |
+| DNG Galaxy S25 | 181 ms | 204 ms | 6.6 ms | 20.3 ms | 204 MB |
+| HEIC iPhone (Display P3) | 906 ms | 996 ms | 5 ms | 17.1 ms | 551 MB |
+
+Ejecutable: 658944 bytes.
