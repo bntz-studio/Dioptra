@@ -128,6 +128,8 @@ pub struct App {
     shown: Option<Key>,
     fit: Detail,
     cache: Cache,
+    /// El archivo visible cambió: lo que se ve es de antes.
+    stale: bool,
     /// Archivo abierto a mano mientras llega la lista de su carpeta.
     opening: Option<PathBuf>,
     /// Foto en la nube cuya descarga ya se aceptó.
@@ -158,6 +160,7 @@ impl App {
             shown: None,
             fit,
             cache: Cache::new(CACHE_BYTES),
+            stale: false,
             opening: None,
             accepted: None,
             pending: None,
@@ -196,6 +199,9 @@ impl App {
                 // Si se vuelve a abrir la foto eliminada, es que se quiere conservar.
                 self.pending.take_if(|(e, _)| same_path(&e.path, &path));
                 self.folder = None;
+                // Sin la lista anterior no se sabría si alguna cambió entretanto.
+                self.cache = Cache::new(CACHE_BYTES);
+                self.stale = false;
                 self.canvas = Canvas::Loading;
                 self.shown = None;
                 self.zooming = None;
@@ -215,8 +221,10 @@ impl App {
                 self.hide_deleted(&mut folder);
                 self.opening = None;
                 self.accepted = folder.current().map(|e| e.path.clone());
+                let hidden = folder.current().is_none_or(|e| !same_path(&e.path, &path));
                 self.folder = Some(folder);
-                self.request()
+                // La foto abierta se está yendo a la Papelera: se muestra su vecina.
+                if hidden { self.show() } else { self.request() }
             }
             Command::Recheck if self.folder.is_some() => vec![Effect::Refresh],
             Command::Recheck => Vec::new(),
@@ -266,7 +274,10 @@ impl App {
                 vec![Effect::Save, Effect::Redraw]
             }
             Command::Delete(now) => {
-                let visible = self.shown.is_some() && self.photo_size().is_some();
+                // Solo se elimina lo que se está viendo.
+                let current = self.folder.as_ref().and_then(Folder::current);
+                let visible = self.photo_size().is_some()
+                    && self.shown.as_ref().zip(current).is_some_and(|(k, e)| same_path(&k.path, &e.path));
                 let Some(entry) = self.folder.as_mut().filter(|_| visible).and_then(Folder::take) else {
                     return Vec::new();
                 };
@@ -466,7 +477,12 @@ impl App {
 
     /// Pone una foto en el lienzo. Si es otra versión de la misma, conserva la vista.
     fn place(&mut self, key: Key, pic: Arc<Picture>) {
-        let same = self.shown.as_ref().is_some_and(|k| k.path == key.path);
+        let mut same = self.shown.as_ref().is_some_and(|k| k.path == key.path);
+        if std::mem::take(&mut self.stale)
+            && let Canvas::Photo(old) = &self.canvas
+        {
+            same &= (old.full_w, old.full_h) == (pic.full_w, pic.full_h);
+        }
         self.shown = Some(key);
         self.canvas = Canvas::Photo(pic);
         if !same {
@@ -494,19 +510,35 @@ impl App {
         self.hide_deleted(&mut fresh);
         // Un archivo recién abierto tiene su propia lista en camino.
         let Some(old) = self.folder.as_ref() else { return Vec::new() };
+        if !same_path(&old.dir, &fresh.dir) {
+            return Vec::new();
+        }
+        // Fotos editadas o reemplazadas desde la última lectura.
+        let known: std::collections::HashMap<&Path, (u64, u64)> =
+            old.entries.iter().map(|e| (e.path.as_path(), (e.size, e.modified))).collect();
+        let changed = |e: &&Entry| known.get(e.path.as_path()).is_some_and(|k| *k != (e.size, e.modified));
+        let changed: Vec<PathBuf> = fresh.entries.iter().filter(changed).map(|e| e.path.clone()).collect();
+        changed.iter().for_each(|p| self.cache.remove(p));
         let before = old.current().map(|e| e.path.clone());
+        let edited = before.as_ref().is_some_and(|p| changed.contains(p));
         let index = before.as_ref().and_then(|p| fresh.entries.iter().position(|e| same_path(&e.path, p)));
         let same = index.is_some();
         let fallback = fresh.index;
         self.folder = Some(Folder { index: index.unwrap_or(fallback), ..fresh });
-        if !same {
+        let message = matches!(self.canvas, Canvas::Message(_));
+        if !same || edited && message {
             return self.show();
         }
-        if matches!(self.canvas, Canvas::Message(_)) { vec![Effect::Redraw] } else { self.request() }
+        if edited {
+            self.stale = true;
+            self.asked = None;
+        }
+        if message { vec![Effect::Redraw] } else { self.request() }
     }
 
     /// Muestra la foto actual, o el estado de espera si aún no está lista.
     fn show(&mut self) -> Vec<Effect> {
+        self.stale = false;
         self.accepted = None;
         let Some(entry) = self.folder.as_ref().and_then(|f| f.current()) else {
             self.canvas = Canvas::Empty;
@@ -608,7 +640,7 @@ impl App {
                 let full_shown = self.shown.as_ref().is_some_and(|k| k.detail == Detail::Full);
                 // Medida de antes de girar la foto.
                 let outdated = self.shown.is_some() && done.key.detail != self.fit_for(&done.key.path);
-                if done.key.detail != Detail::Full && (full_shown || outdated) {
+                if done.key.detail != Detail::Full && (full_shown && !self.stale || outdated) {
                     return Vec::new();
                 }
                 self.place(done.key, pic);
@@ -650,7 +682,7 @@ mod tests {
         Key { path: path(i), detail: FIT }
     }
     fn folder(ids: std::ops::Range<usize>, current: usize, cloud: &[usize]) -> Folder {
-        let e = ids.map(|i| Entry { path: path(i), size: 1, cloud_only: cloud.contains(&i) }).collect();
+        let e = ids.map(|i| Entry { path: path(i), size: 1, modified: 0, cloud_only: cloud.contains(&i) }).collect();
         Folder::from_entries(e, &path(current))
     }
     fn pic(w: u32) -> Arc<Picture> {
@@ -1246,7 +1278,7 @@ mod tests {
         assert_eq!((names(&a).len(), a.current_path()), (8, Some(path(5).as_path())));
         // En otra carpeta, deshacer no la mezcla con la lista.
         a.run(Command::Open("D:\\otra\\7.jpg".into()));
-        let other = vec![Entry { path: "D:\\otra\\7.jpg".into(), size: 1, cloud_only: false }];
+        let other = vec![Entry { path: "D:\\otra\\7.jpg".into(), size: 1, modified: 0, cloud_only: false }];
         a.run(Command::Listed("D:\\otra\\7.jpg".into(), Ok(Folder::from_entries(other, Path::new("D:\\otra\\7.jpg")))));
         assert_eq!(a.run(Command::Undo), [Effect::Redraw]);
         assert_eq!((names(&a).len(), a.notice()), (1, None));
@@ -1289,5 +1321,90 @@ mod tests {
     fn recheck_without_folder_does_nothing() {
         assert_eq!(App::new(FIT).run(Command::Recheck), []);
         assert_eq!(App::new(FIT).run(Command::Close), [Effect::Quit]);
+    }
+
+    /// La misma carpeta, con algunas fotos modificadas después.
+    fn edited(current: usize, ids: &[usize]) -> Folder {
+        let mut f = folder(0..9, current, &[]);
+        ids.iter().for_each(|i| f.entries[*i].modified = 9);
+        f
+    }
+
+    #[test]
+    fn late_refresh_of_another_folder_is_ignored() {
+        let mut a = app(3, &[]);
+        let other = PathBuf::from("D:\\otra\\7.jpg");
+        a.run(Command::Open(other.clone()));
+        let e = vec![Entry { path: other.clone(), size: 1, modified: 0, cloud_only: false }];
+        a.run(Command::Listed(other.clone(), Ok(Folder::from_entries(e, &other))));
+        assert_eq!(a.run(Command::Refreshed(folder(0..9, 3, &[]))), []);
+        assert_eq!(a.current_path(), Some(other.as_path()));
+    }
+
+    #[test]
+    fn edited_photo_is_decoded_again() {
+        let mut a = app(3, &[]);
+        a.on_done(done(4));
+        a.on_done(done(2));
+        let e = a.run(Command::Refreshed(edited(3, &[3, 4])));
+        assert_eq!(wants(&e), [key(3), key(4), key(5)], "la 2 no cambió");
+        assert_eq!(shown(&a), Some(3), "la anterior sigue a la vista mientras tanto");
+        assert!(a.on_done(Done { key: key(3), result: Ok(pic(77)) }).contains(&Effect::Redraw));
+        assert_eq!(shown(&a), Some(77));
+        assert_eq!(a.view.zoom, View::fit_zoom((77, 1), a.win), "el tamaño nuevo se vuelve a ajustar");
+        assert!(!wants(&a.run(Command::Refreshed(edited(3, &[3, 4])))).contains(&key(3)));
+    }
+
+    #[test]
+    fn edited_photo_replaces_the_full_version_and_its_data() {
+        let mut a = app(3, &[]);
+        a.run(Command::ToggleInfo);
+        let full = Key { path: path(3), detail: Detail::Full };
+        a.on_done(Done { key: full, result: Ok(pic(3000)) });
+        assert_eq!(shown(&a), Some(3000));
+        a.run(Command::Refreshed(edited(3, &[3])));
+        let e = a.on_done(Done { key: key(3), result: Ok(pic(77)) });
+        assert_eq!(shown(&a), Some(77));
+        assert!(e.iter().any(|e| matches!(e, Effect::Inspect(..))));
+    }
+
+    #[test]
+    fn unreadable_photo_is_tried_again_when_it_changes() {
+        let mut a = app(3, &[]);
+        a.run(Command::Next);
+        a.on_done(Done { key: key(4), result: Err(DecodeError::Corrupt) });
+        assert_eq!(message(&a), Some(text::CORRUPT));
+        assert!(!wants(&a.run(Command::Refreshed(folder(0..9, 4, &[])))).contains(&key(4)));
+        assert!(wants(&a.run(Command::Refreshed(edited(4, &[4])))).contains(&key(4)));
+    }
+
+    #[test]
+    fn opening_forgets_old_versions_of_neighbors() {
+        let mut a = app(3, &[]);
+        a.on_done(done(4));
+        a.run(Command::Open(path(3)));
+        a.on_done(done(3));
+        let e = a.run(Command::Listed(path(3), Ok(folder(0..9, 3, &[]))));
+        assert!(wants(&e).contains(&key(4)));
+    }
+
+    #[test]
+    fn delete_never_takes_a_photo_that_is_not_visible() {
+        let mut a = app(3, &[]);
+        let now = Instant::now();
+        a.on_done(done(4));
+        a.run(Command::Delete(now));
+        a.run(Command::Expire(now + UNDO_TIME));
+        // Windows aún está moviendo la 3 y se vuelve a abrir desde el Explorador.
+        a.run(Command::Open(path(3)));
+        a.on_done(done(3));
+        a.run(Command::Listed(path(3), Ok(folder(0..9, 3, &[]))));
+        let visible = shown(&a);
+        let current = a.current_path().map(Path::to_path_buf);
+        assert!(visible.is_none_or(|v| Some(path(v)) == current), "se ve {visible:?} y la actual es {current:?}");
+        // Aunque no coincidieran, nunca se elimina otra.
+        a.shown = Some(key(8));
+        a.canvas = Canvas::Photo(pic(8));
+        assert_eq!(a.run(Command::Delete(now)), []);
     }
 }

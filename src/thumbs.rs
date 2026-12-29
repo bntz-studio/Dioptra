@@ -107,7 +107,7 @@ mod tests {
     use std::cell::Cell;
 
     fn entry(i: usize, cloud_only: bool) -> Entry {
-        Entry { path: format!("C:/fotos/{i}.jpg").into(), size: 1, cloud_only }
+        Entry { path: format!("C:/fotos/{i}.jpg").into(), size: 1, modified: 0, cloud_only }
     }
     fn pic() -> Picture {
         Picture { w: 1, h: 1, bgra: vec![0; 4], full_w: 1, full_h: 1, color: ColorSource::Srgb, reduced: false }
@@ -139,7 +139,7 @@ mod tests {
             asked.set(true);
             Some(pic())
         };
-        let raw = Entry { path: "C:/fotos/a.CR2".into(), size: 1, cloud_only: false };
+        let raw = Entry { path: "C:/fotos/a.CR2".into(), size: 1, modified: 0, cloud_only: false };
         assert!(thumbnail_with(&raw, shell, |_| Some(pic())).is_some());
         assert!(!asked.get());
         assert!(thumbnail_with(&raw, shell, |_| None).is_some(), "si no se puede, vale la de Windows");
@@ -184,7 +184,7 @@ mod tests {
         let jpeg =
             crate::decode::sample::encode(&GUID_ContainerFormatJpeg, 600, 400, |_, _| [0, 0, 255]);
         std::fs::write(&path, jpeg).unwrap();
-        let t = thumbnail(&Entry { path: path.clone(), size: 1, cloud_only: false }, 120);
+        let t = thumbnail(&Entry { path: path.clone(), size: 1, modified: 0, cloud_only: false }, 120);
         std::fs::remove_file(&path).unwrap();
         let t = t.unwrap();
         assert!(t.w <= 120 && t.h <= 120 && t.w > t.h, "{}x{}", t.w, t.h);

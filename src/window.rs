@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -28,7 +28,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::app::{App, Canvas, Command, Effect, Point};
 use crate::color::{self, Screen};
 use crate::decode::{Detail, Picture};
-use crate::folder::{Entry, Folder};
+use crate::folder::{EXTENSIONS, Entry, Folder};
 use crate::instance;
 use crate::metadata::{self, Info};
 use crate::overlay::{Overlay, Thumb};
@@ -50,6 +50,8 @@ const CLOUD_WAIT_MS: u32 = 500;
 const BENCH_STEPS: usize = 10;
 /// Datos del panel mientras no se sabe cuántos tiene la foto.
 const ALL_ROWS: usize = 7;
+/// Al cerrar, lo que puede tardar en terminar una copia recién pedida.
+const FINISH_TIME: Duration = Duration::from_secs(10);
 const MIN_SIZE: (i32, i32) = (480, 360);
 const WHEEL_FACTOR: f32 = 1.2;
 /// Bit de WM_KEYDOWN: la tecla ya estaba pulsada.
@@ -294,8 +296,15 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
                 // SAFETY: fuera del préstamo del estado, porque envía mensajes a la ventana.
                 let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(title)) };
             }
-            // SAFETY: ventana propia y sin préstamos activos.
-            Effect::Quit => drop(unsafe { DestroyWindow(hwnd) }),
+            Effect::Quit => {
+                // SAFETY: ventana propia y sin préstamos activos.
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                // Ctrl+C y cerrar enseguida: la copia aún se está preparando, y la entrega esta ventana.
+                with(hwnd, |v| v.actions.finish(FINISH_TIME));
+                drain(hwnd);
+                // SAFETY: igual que arriba.
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
         }
     }
 }
@@ -628,12 +637,11 @@ fn open_dialog(hwnd: HWND) -> Result<PathBuf> {
     // SAFETY: COM se inicia en este hilo y la ruta devuelta se libera tras copiarla.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let types = HSTRING::from(EXTENSIONS.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";"));
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("Fotos"),
-            pszSpec: w!(
-                "*.jpg;*.jpeg;*.png;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.avif;*.heic;*.heif;*.arw;*.srf;*.sr2;*.cr2;*.cr3;*.dng;*.nef;*.raf"
-            ),
+            pszSpec: PCWSTR(types.as_ptr()),
         }])?;
         dialog.Show(Some(hwnd))?;
         let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
@@ -721,7 +729,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         match msg {
             WM_NCCALCSIZE if wp.0 != 0 => {
                 // Toda la ventana es lienzo. Maximizada, Windows la extiende fuera de la pantalla.
-                if IsZoomed(hwnd).as_bool() {
+                // En pantalla completa sigue contando como maximizada, pero ocupa la pantalla exacta.
+                let framed = GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as isize != 0;
+                if framed && IsZoomed(hwnd).as_bool() {
                     let dpi = GetDpiForWindow(hwnd);
                     let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
                     let (x, y) = (

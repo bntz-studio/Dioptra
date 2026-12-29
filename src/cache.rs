@@ -52,6 +52,11 @@ impl Cache {
         self.trim(wanted);
     }
 
+    /// Olvida todas las versiones de una foto.
+    pub fn remove(&mut self, path: &Path) {
+        self.items.retain(|(k, _)| k.path != path);
+    }
+
     /// Libera primero lo que no se pide y nunca la foto actual (`wanted[0]`).
     pub fn trim(&mut self, wanted: &[Key]) {
         let rank = |k: &Key| wanted.iter().position(|w| w == k);
@@ -78,7 +83,7 @@ mod tests {
     const FIT: Detail = Detail::Fit { w: 1920, h: 1200 };
 
     fn entries(n: usize, cloud: &[usize]) -> Vec<Entry> {
-        (0..n).map(|i| Entry { path: format!("{i}").into(), size: 1, cloud_only: cloud.contains(&i) }).collect()
+        (0..n).map(|i| Entry { path: format!("{i}").into(), size: 1, modified: 0, cloud_only: cloud.contains(&i) }).collect()
     }
     fn key(i: usize, detail: Detail) -> Key {
         Key { path: format!("{i}").into(), detail }

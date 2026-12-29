@@ -231,7 +231,7 @@ fn decode_from<R: Read + Seek>(mut r: R, ext: &str, detail: Detail, max_side: u3
     r.read_to_end(&mut bytes).map_err(io)?;
     // Los códecs HEIF, AVIF y RAW de Windows ya entregan la imagen orientada.
     let (orientation, adobe) = match ext.as_str() {
-        "jpg" | "jpeg" | "tif" | "tiff" | "png" | "webp" => exif_hints(&bytes),
+        "jpg" | "jpeg" | "jfif" | "jpe" | "tif" | "tiff" | "png" | "webp" => exif_hints(&bytes),
         _ => (1, false),
     };
     let mut pic = wic(&bytes, orientation, detail, max_side)?;
@@ -377,7 +377,7 @@ mod tests {
             (6, (16, 48), (2, 2), (2, 45)),
             (8, (16, 48), (2, 45), (2, 2)),
         ] {
-            let p = go(with_orientation(&j, o), "jpg", FIT, 16384).unwrap();
+            let p = go(with_orientation(&j, o), if o == 6 { "jfif" } else { "jpg" }, FIT, 16384).unwrap();
             assert_eq!((p.w, p.h), size, "orientación {o}");
             assert_eq!((p.full_w, p.full_h), size);
             assert!(near(at(&p, red.0, red.1), RED) && near(at(&p, blue.0, blue.1), BLUE), "orientación {o}");

@@ -24,9 +24,23 @@ unsafe fn icc_context(ctx: &ID2D1DeviceContext, icc: &[u8]) -> Result<ID2D1Color
     unsafe { ctx.CreateColorContext(D2D1_COLOR_SPACE_CUSTOM, Some(icc)) }
 }
 
+/// Como `convert_to`, pero con un perfil de pantalla dañado la trata como sRGB en vez de no dibujar.
+pub fn convert(
+    ctx: &ID2D1DeviceContext,
+    photo: &ID2D1Bitmap1,
+    size: D2D_SIZE_U,
+    source: &ColorSource,
+    screen: &Screen,
+) -> Result<Option<ID2D1Bitmap1>> {
+    match convert_to(ctx, photo, size, source, screen) {
+        Err(e) if screen.is_some() && !crate::render::is_lost(&e) => convert_to(ctx, photo, size, source, &None),
+        r => r,
+    }
+}
+
 /// Devuelve la foto con los colores de la pantalla, o `None` si no hay nada que convertir.
 /// Se hace una vez por foto, fuera de `BeginDraw`/`EndDraw`.
-pub fn convert(
+fn convert_to(
     ctx: &ID2D1DeviceContext,
     photo: &ID2D1Bitmap1,
     size: D2D_SIZE_U,
@@ -153,6 +167,9 @@ mod tests {
 
     /// Convierte un color BGR y devuelve el resultado.
     fn shown(bgr: [u8; 3], source: &ColorSource) -> [u8; 3] {
+        shown_on(bgr, source, &None)
+    }
+    fn shown_on(bgr: [u8; 3], source: &ColorSource, screen: &Screen) -> [u8; 3] {
         let ctx = offscreen().unwrap();
         let size = D2D_SIZE_U { width: 4, height: 4 };
         let data = [bgr[0], bgr[1], bgr[2], 255].repeat(16);
@@ -170,7 +187,7 @@ mod tests {
         unsafe {
             let photo =
                 ctx.CreateBitmap(size, Some(data.as_ptr().cast()), 16, &props(D2D1_BITMAP_OPTIONS_NONE)).unwrap();
-            let result = convert(&ctx, &photo, size, source, &None).unwrap().unwrap_or(photo);
+            let result = convert(&ctx, &photo, size, source, screen).unwrap().unwrap_or(photo);
             let read = ctx
                 .CreateBitmap(size, None, 0, &props(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW))
                 .unwrap();
@@ -195,6 +212,16 @@ mod tests {
         let mut fake = vec![7u8; 400];
         fake[16..20].copy_from_slice(b"RGB ");
         assert_eq!(shown([50, 100, 200], &ColorSource::Icc(fake.into())), [50, 100, 200]);
+    }
+
+    #[test]
+    fn broken_monitor_profile_is_srgb() {
+        let mut fake = vec![7u8; 400];
+        fake[16..20].copy_from_slice(b"RGB ");
+        let screen: Screen = Some(fake.into());
+        assert_eq!(shown_on([50, 100, 200], &ColorSource::Srgb, &screen), [50, 100, 200]);
+        let adobe = shown([50, 100, 200], &ColorSource::AdobeRgb);
+        assert_eq!(shown_on([50, 100, 200], &ColorSource::AdobeRgb, &screen), adobe);
     }
 
     #[test]

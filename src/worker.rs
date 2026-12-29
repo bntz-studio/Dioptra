@@ -1,14 +1,20 @@
 //! Hilos que decodifican. Solo cuenta la última lista de fotos pedida.
 
+use std::os::windows::fs::MetadataExt;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use crate::cache::Key;
 use crate::decode::{DecodeError, Picture, decode};
+use crate::folder::is_cloud_only;
 
 /// Lado máximo de una textura en cualquier gráfica compatible con Direct3D 11.
 pub const MAX_SIDE: u32 = 16384;
+
+/// Descargas de la nube simultáneas. Esperan a la red, casi sin usar el procesador.
+const DOWNLOADS: usize = 4;
 
 pub struct Done {
     pub key: Key,
@@ -19,8 +25,14 @@ type Notify = Arc<dyn Fn(Done) + Send + Sync>;
 type Decoder = Arc<dyn Fn(&Key) -> Result<Picture, DecodeError> + Send + Sync>;
 
 struct State<K> {
+    /// Última lista pedida.
+    wanted: Vec<K>,
     pending: Vec<K>,
+    /// Trabajos lentos, para los hilos reservados a ellos.
+    slow: Vec<K>,
     running: Vec<K>,
+    /// Trabajos sin terminar, aviso incluido.
+    busy: usize,
     quit: bool,
 }
 
@@ -32,16 +44,25 @@ pub struct Pool<K = Key> {
 
 impl Pool {
     pub fn new(threads: usize, notify: Notify) -> Pool {
-        Pool::with_decoder(threads, notify, Arc::new(|k: &Key| decode(&k.path, k.detail, MAX_SIDE)))
+        // Una descarga lenta no debe impedir ver las fotos que ya están en el disco.
+        let cloud = |k: &Key| std::fs::metadata(&k.path).is_ok_and(|m| is_cloud_only(m.file_attributes()));
+        Pool::with_lanes(threads, notify, Arc::new(|k: &Key| decode(&k.path, k.detail, MAX_SIDE)), cloud)
     }
 
-    pub fn with_decoder(threads: usize, notify: Notify, decoder: Decoder) -> Pool {
-        Pool::start(
-            threads,
+    /// `slow` separa los trabajos que pueden tardar mucho, para que no ocupen los hilos normales.
+    pub fn with_lanes(threads: usize, notify: Notify, decoder: Decoder, slow: fn(&Key) -> bool) -> Pool {
+        Pool::spawn(
+            (threads, DOWNLOADS),
             false,
+            slow,
             move |k| decoder(k).map(Arc::new),
             move |key, r| notify(Done { key, result: r.unwrap_or(Err(DecodeError::Corrupt)) }),
         )
+    }
+
+    #[cfg(test)]
+    fn with_decoder(threads: usize, notify: Notify, decoder: Decoder) -> Pool {
+        Pool::with_lanes(threads, notify, decoder, |_| false)
     }
 }
 
@@ -54,26 +75,47 @@ impl<K: Clone + PartialEq + Send + 'static> Pool<K> {
         work: impl Fn(&K) -> T + Send + Sync + 'static,
         notify: impl Fn(K, Option<T>) + Send + Sync + 'static,
     ) -> Pool<K> {
-        let state = State { pending: Vec::new(), running: Vec::new(), quit: false };
+        Pool::spawn((threads, 0), background, |_| false, work, notify)
+    }
+
+    fn spawn<T: 'static>(
+        (normal, slow): (usize, usize),
+        background: bool,
+        is_slow: fn(&K) -> bool,
+        work: impl Fn(&K) -> T + Send + Sync + 'static,
+        notify: impl Fn(K, Option<T>) + Send + Sync + 'static,
+    ) -> Pool<K> {
+        let (wanted, pending) = (Vec::new(), Vec::new());
+        let state = State { wanted, pending, slow: Vec::new(), running: Vec::new(), busy: 0, quit: false };
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
         let job = Arc::new((work, notify));
-        for _ in 0..threads {
+        for i in 0..normal + slow {
+            let lane = if i < normal { Lane::Normal(is_slow) } else { Lane::Slow };
             let (shared, job) = (shared.clone(), job.clone());
             std::thread::spawn(move || {
                 if background {
                     // SAFETY: cambia solo la prioridad de este hilo.
                     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
                 }
-                run(&shared, &job.0, &job.1)
+                run(&shared, lane, &job.0, &job.1)
             });
         }
         Pool { shared }
     }
 
+    /// Espera a que termine todo, avisos incluidos. Devuelve `false` si se agota el tiempo.
+    pub fn finish(&self, limit: Duration) -> bool {
+        let s = self.shared.0.lock().unwrap();
+        let unfinished = |s: &mut State<K>| s.busy > 0 || !s.pending.is_empty() || !s.slow.is_empty();
+        !self.shared.1.wait_timeout_while(s, limit, unfinished).unwrap().1.timed_out()
+    }
+
     /// Reemplaza todo lo pendiente. Lo que ya está en marcha termina.
     pub fn set_wanted(&self, keys: Vec<K>) {
         let mut s = self.shared.0.lock().unwrap();
-        s.pending = keys.into_iter().filter(|k| !s.running.contains(k)).collect();
+        s.pending = keys.iter().filter(|k| !s.running.contains(k)).cloned().collect();
+        s.slow.clear();
+        s.wanted = keys;
         self.shared.1.notify_all();
     }
 }
@@ -85,21 +127,54 @@ impl<K> Drop for Pool<K> {
     }
 }
 
-fn run<K: Clone + PartialEq, T>(shared: &Shared<K>, work: &impl Fn(&K) -> T, notify: &impl Fn(K, Option<T>)) {
+enum Lane<K> {
+    /// Aparta los trabajos lentos, según esta función.
+    Normal(fn(&K) -> bool),
+    Slow,
+}
+
+impl<K> Lane<K> {
+    fn queue<'a>(&self, s: &'a mut State<K>) -> &'a mut Vec<K> {
+        if let Lane::Normal(_) = self { &mut s.pending } else { &mut s.slow }
+    }
+}
+
+fn run<K: Clone + PartialEq, T>(
+    shared: &Shared<K>,
+    lane: Lane<K>,
+    work: &impl Fn(&K) -> T,
+    notify: &impl Fn(K, Option<T>),
+) {
     loop {
         let key = {
-            let mut s = shared.1.wait_while(shared.0.lock().unwrap(), |s| s.pending.is_empty() && !s.quit).unwrap();
+            let mut s = shared.1.wait_while(shared.0.lock().unwrap(), |s| lane.queue(s).is_empty() && !s.quit).unwrap();
             if s.quit {
                 return;
             }
-            let key = s.pending.remove(0);
+            let key = lane.queue(&mut s).remove(0);
             s.running.push(key.clone());
+            s.busy += 1;
             key
         };
+        if let Lane::Normal(is_slow) = lane
+            && is_slow(&key)
+        {
+            let mut s = shared.0.lock().unwrap();
+            s.running.retain(|k| *k != key);
+            s.busy -= 1;
+            // Pudo dejar de hacer falta mientras se comprobaba.
+            if s.wanted.contains(&key) {
+                s.slow.push(key);
+            }
+            shared.1.notify_all();
+            continue;
+        }
         // Un fallo inesperado en un archivo no debe dejar el visor sin hilos.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&key)));
         shared.0.lock().unwrap().running.retain(|k| *k != key);
         notify(key, result.ok());
+        shared.0.lock().unwrap().busy -= 1;
+        shared.1.notify_all();
     }
 }
 
@@ -183,5 +258,47 @@ mod tests {
         pool.set_wanted(vec![key(0), key(1)]);
         assert_eq!(rx.recv_timeout(WAIT).unwrap().result.err(), Some(DecodeError::Corrupt));
         assert!(rx.recv_timeout(WAIT).unwrap().result.is_ok());
+    }
+
+    #[test]
+    fn slow_downloads_do_not_block_local_photos() {
+        let (tx, rx) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let pool = Pool::with_lanes(
+            1,
+            Arc::new(move |d| drop(tx.send(d))),
+            Arc::new(move |k: &Key| {
+                if *k == key(1) || *k == key(2) {
+                    let _ = gate.lock().unwrap().recv_timeout(WAIT);
+                }
+                Ok(pic())
+            }),
+            |k| *k == key(1) || *k == key(2),
+        );
+        pool.set_wanted(vec![key(1)]);
+        std::thread::sleep(Duration::from_millis(50));
+        pool.set_wanted(vec![key(2)]);
+        std::thread::sleep(Duration::from_millis(50));
+        pool.set_wanted(vec![key(3)]);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).map(|d| d.key), Ok(key(3)));
+        go.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(WAIT).unwrap().key, key(1), "la descarga también termina");
+    }
+
+    #[test]
+    fn finish_waits_for_the_notification() {
+        let count = Arc::new(Mutex::new(0));
+        let c = count.clone();
+        let nap = || std::thread::sleep(Duration::from_millis(60));
+        let pool = Pool::start(1, false, move |_: &u8| nap(), move |_, _| {
+            nap();
+            *c.lock().unwrap() += 1;
+        });
+        assert!(pool.finish(WAIT), "sin trabajo no espera");
+        pool.set_wanted(vec![1, 2]);
+        assert!(!pool.finish(Duration::from_millis(5)));
+        assert!(pool.finish(WAIT));
+        assert_eq!(*count.lock().unwrap(), 2);
     }
 }

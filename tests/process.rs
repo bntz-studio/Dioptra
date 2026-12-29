@@ -123,3 +123,48 @@ fn closing_an_idle_viewer_is_clean() {
     assert!(status.success(), "{status:?}");
     assert!(start.elapsed() < Duration::from_millis(1000), "tardó {:?} en cerrar", start.elapsed());
 }
+
+/// Maximizada, Windows recorta un borde de la ventana. En pantalla completa no debe hacerlo.
+#[test]
+fn fullscreen_from_maximized_covers_the_screen() {
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    let dir = std::env::temp_dir().join(format!("visor-completa-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.bmp"), bmp(300, 200)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_visor"))
+        .env("LOCALAPPDATA", &dir)
+        .env("VISOR_INSTANCIA", format!("completa-{}", std::process::id()))
+        .arg(dir.join("a.bmp"))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    let size = |h, client| {
+        let mut r = RECT::default();
+        // SAFETY: `r` es una salida local.
+        unsafe { if client { GetClientRect(h, &mut r) } else { GetWindowRect(h, &mut r) } }.unwrap();
+        (r.right - r.left, r.bottom - r.top)
+    };
+    let hwnd = window_of(child.id());
+    let sizes = hwnd.map(|h| {
+        // SAFETY: solo se escribe a la ventana del proceso creado aquí.
+        let step = |k: usize| unsafe {
+            let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(k), LPARAM(0));
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        let _ = unsafe { ShowWindowAsync(h, SW_MAXIMIZE) };
+        std::thread::sleep(Duration::from_millis(300));
+        let before = (size(h, false), size(h, true));
+        step(0x7A);
+        let full = (size(h, false), size(h, true));
+        step(0x7A);
+        (before, full, (size(h, false), size(h, true)))
+    });
+    let _ = (child.kill(), child.wait());
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (before, full, after) = sizes.expect("ventana del visor");
+    assert!(before.1.0 < before.0.0, "maximizada tiene borde: {before:?}");
+    assert_eq!(full.0, full.1, "en pantalla completa todo es lienzo");
+    assert_eq!(after, before, "al salir vuelve a estar maximizada");
+}

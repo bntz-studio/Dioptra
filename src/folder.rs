@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::PCWSTR;
 
 pub const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "avif", "heic", "heif", "arw", "srf", "sr2", "cr2",
+    "jpg", "jpeg", "jfif", "jpe", "png", "webp", "gif", "bmp", "tif", "tiff", "avif", "heic", "heif", "arw", "srf", "sr2", "cr2",
     "cr3", "dng", "nef", "raf",
 ];
 
@@ -22,6 +22,8 @@ const CLOUD_MASK: u32 = 0x441000;
 pub struct Entry {
     pub path: PathBuf,
     pub size: u64,
+    /// Última modificación, en la unidad de Windows.
+    pub modified: u64,
     pub cloud_only: bool,
 }
 
@@ -54,6 +56,11 @@ fn natural(a: &[u16], b: &[u16]) -> Order {
     unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0).then_with(|| a.cmp(b))
 }
 
+fn entry(path: PathBuf, meta: &fs::Metadata) -> Entry {
+    let cloud_only = is_cloud_only(meta.file_attributes());
+    Entry { path, size: meta.len(), modified: meta.last_write_time(), cloud_only }
+}
+
 fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in fs::read_dir(dir)? {
@@ -65,7 +72,7 @@ fn list(dir: &Path) -> io::Result<Vec<Entry>> {
         // En Windows estos datos vienen del propio listado, sin tocar el archivo.
         let Ok(meta) = item.metadata() else { continue };
         if !meta.is_dir() {
-            entries.push(Entry { path, size: meta.len(), cloud_only: is_cloud_only(meta.file_attributes()) });
+            entries.push(entry(path, &meta));
         }
     }
     Ok(entries)
@@ -81,18 +88,18 @@ impl Folder {
         let mut entries = file.parent().map(list).transpose().unwrap_or_default().unwrap_or_default();
         // Un archivo elegido a mano se muestra aunque no esté en la lista.
         if !entries.iter().any(|e| same_path(&e.path, &file)) {
-            entries.push(Entry {
-                path: file.clone(),
-                size: meta.len(),
-                cloud_only: is_cloud_only(meta.file_attributes()),
-            });
+            entries.push(entry(file.clone(), &meta));
         }
         Ok(Folder::from_entries(entries, &file))
     }
 
     pub fn from_entries(entries: Vec<Entry>, current: &Path) -> Folder {
         let mut keyed: Vec<_> = entries.into_iter().map(|e| (wide(&e.path), e)).collect();
-        keyed.sort_by(|a, b| natural(&a.0, &b.0));
+        // Con algunos signos (², ½) el orden de Windows es incoherente y `sort_by` puede abortar.
+        let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| keyed.sort_by(|a, b| natural(&a.0, &b.0))));
+        if sorted.is_err() {
+            keyed.sort_by_cached_key(|(_, e)| e.path.to_string_lossy().to_lowercase());
+        }
         let entries: Vec<Entry> = keyed.into_iter().map(|(_, e)| e).collect();
         let index = entries.iter().position(|e| same_path(&e.path, current)).unwrap_or(0);
         Folder { entries, index, dir: current.parent().unwrap_or(Path::new("")).to_path_buf() }
@@ -145,10 +152,16 @@ impl Folder {
 
     /// Vuelve a leer la carpeta. Si la foto actual ya no está, pasa a la vecina.
     pub fn refresh(&mut self) -> io::Result<()> {
-        let fresh = match list(&self.dir) {
+        let mut fresh = match list(&self.dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             other => other?,
         };
+        // Un archivo elegido a mano puede tener una extensión que no se lista.
+        if let Some(e) = self.current().filter(|e| !is_supported(&e.path))
+            && let Ok(meta) = fs::metadata(&e.path)
+        {
+            fresh.push(entry(e.path.clone(), &meta));
+        }
         let present: std::collections::HashSet<&Path> = fresh.iter().map(|e| e.path.as_path()).collect();
         let after = self.entries.iter().skip(self.index);
         let before = self.entries.iter().take(self.index).rev();
@@ -220,7 +233,7 @@ mod tests {
         assert_eq!(names(&f).len(), 3);
         assert_eq!(f.take().unwrap().path.file_name().unwrap(), "foto10.jpg");
         assert_eq!(name(&f), "foto2.jpg");
-        assert_eq!(f.put_back(Entry { path: "D:\\otra\\a.jpg".into(), size: 1, cloud_only: false }), None);
+        assert_eq!(f.put_back(Entry { path: "D:\\otra\\a.jpg".into(), size: 1, modified: 0, cloud_only: false }), None);
         f.hide(|p| p.ends_with("Foto1.jpg"));
         assert_eq!((names(&f).len(), name(&f)), (1, "foto2.jpg".to_string()));
         f.take();
@@ -249,7 +262,7 @@ mod tests {
 
     #[test]
     fn supported_ignores_case() {
-        for e in "JPG jpeg cr2 ARW srf sr2 dng heic heif avif webp png gif bmp tif TIFF cr3 nef raf".split(' ') {
+        for e in "JPG jpeg jfif jpe cr2 ARW srf sr2 dng heic heif avif webp png gif bmp tif TIFF cr3 nef raf".split(' ') {
             assert!(is_supported(Path::new(&format!("a.{e}"))), "{e}");
         }
         for e in ["a.svg", "a.txt", "a", ".jpg"] {
@@ -308,5 +321,42 @@ mod tests {
         assert!(p.to_string_lossy().encode_utf16().count() > 260);
         let f = Folder::open(&p).unwrap();
         assert_eq!(name(&f), "niño 🏔️.jpg");
+    }
+
+    #[test]
+    fn hand_picked_file_survives_a_refresh() {
+        let t = TempDir::new();
+        let odd = t.file("m.raro");
+        t.file("a.jpg");
+        t.file("z.jpg");
+        let mut f = Folder::open(&odd).unwrap();
+        f.refresh().unwrap();
+        assert_eq!((name(&f).as_str(), f.entries.len()), ("m.raro", 3));
+        fs::remove_file(&odd).unwrap();
+        f.refresh().unwrap();
+        assert_eq!(name(&f), "z.jpg");
+    }
+
+    #[test]
+    fn inconsistent_names_do_not_break_sorting() {
+        // Windows no ordena de forma coherente los nombres que mezclan cifras con estos signos.
+        let signs = ['1', '2', '0', '²', '½', '³', 'a', '-', '¼'];
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as usize
+        };
+        for _ in 0..20 {
+            let entries: Vec<Entry> = (0..300)
+                .map(|_| {
+                    let name: String = (0..1 + next() % 6).map(|_| signs[next() % signs.len()]).collect();
+                    Entry { path: format!("C:/f/{name}.jpg").into(), size: 1, modified: 0, cloud_only: false }
+                })
+                .collect();
+            let current = entries[5].path.clone();
+            let f = Folder::from_entries(entries, &current);
+            assert_eq!(f.entries.len(), 300);
+            assert_eq!(f.current().unwrap().path, current);
+        }
     }
 }
