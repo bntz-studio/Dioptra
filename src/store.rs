@@ -35,6 +35,11 @@ impl PartialEq for Store {
     }
 }
 
+/// Carpeta de datos del visor.
+pub fn data_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Visor"))
+}
+
 fn key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
 }

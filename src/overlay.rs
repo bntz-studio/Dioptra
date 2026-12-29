@@ -12,7 +12,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::decode::Picture;
 use crate::metadata::Histogram;
-use crate::ui::{Control, Hit, Layout, Rect, ZOOM_LEVELS};
+use crate::text;
+use crate::ui::{Control, Hit, Layout, Menu, Rect, labels};
 
 /// Todo lo que hace falta para dibujar un fotograma de los controles.
 pub struct Overlay {
@@ -24,7 +25,10 @@ pub struct Overlay {
     pub title: (String, usize),
     pub counter: String,
     pub zoom: String,
-    /// Fila del menú que corresponde al zoom actual.
+    pub menu: Option<Menu>,
+    /// Texto del aviso.
+    pub notice: &'static str,
+    /// Fila del menú de zoom que corresponde al zoom actual.
     pub level: Option<usize>,
     pub maximized: bool,
     pub fullscreen: bool,
@@ -56,6 +60,7 @@ const fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
 const SURFACE: D2D1_COLOR_F = color(0x1E1E1E, 0.72);
 const BORDER: D2D1_COLOR_F = color(0xFFFFFF, 0.08);
 const HOVER: D2D1_COLOR_F = color(0xFFFFFF, 0.10);
+const PRESSABLE_HOVER: D2D1_COLOR_F = color(0xFFFFFF, 0.20);
 const CLOSE_HOVER: D2D1_COLOR_F = color(0xC42B1C, 1.0);
 const ACTIVE: D2D1_COLOR_F = color(0xF3F3F3, 1.0);
 pub const SECONDARY: D2D1_COLOR_F = color(0x9E9E9E, 1.0);
@@ -132,7 +137,7 @@ fn strokes(c: Control, o: &Overlay) -> &'static [&'static [(f32, f32)]] {
             &[(6.0, 13.5), (2.5, 13.5), (2.5, 10.0)],
         ],
         Control::Info => &[&[(8.0, 7.0), (8.0, 11.5)], &[(8.0, 4.5), (8.0, 4.6)]],
-        Control::ZoomMenu | Control::Rotate | Control::Favorite => &[],
+        Control::ZoomMenu | Control::Rotate | Control::Favorite | Control::More => &[],
     }
 }
 
@@ -231,6 +236,7 @@ impl Painter<'_> {
                 Control::Rotate => "\u{E7AD}",
                 Control::Favorite if o.favorite => "\u{E735}",
                 Control::Favorite => "\u{E734}",
+                Control::More => "\u{E712}",
                 _ => "",
             };
             if !glyph.is_empty() {
@@ -377,6 +383,19 @@ impl Painter<'_> {
         Ok(())
     }
 
+    unsafe fn toast(&self) {
+        let Some(t) = &self.o.layout.toast else { return };
+        unsafe {
+            self.text(self.o.notice, t.label, &ACTIVE);
+            if let Some(r) = t.undo {
+                let hot = self.o.hover == Some(Hit::Undo);
+                let fill = if hot { &PRESSABLE_HOVER } else { &HOVER };
+                self.ctx.FillRoundedRectangle(&rounded(r, 6.0 * self.o.scale), self.with(fill));
+                self.text(text::UNDO, r, &ACTIVE);
+            }
+        }
+    }
+
     unsafe fn upload(&self, p: &Picture) -> Result<ID2D1Bitmap1> {
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -429,6 +448,7 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
     let chrome = panels.len();
     panels.extend(fixed);
     panels.extend(l.strip.as_ref().map(|s| (s.rect, 0.0)));
+    panels.extend(l.toast.as_ref().map(|t| (t.rect, 10.0 * o.scale)));
     // SAFETY: todos los objetos pertenecen al mismo dispositivo y viven durante la llamada.
     unsafe {
         let factory = ctx.GetFactory()?;
@@ -484,6 +504,7 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
         }
         p.info()?;
         p.strip(uploaded)?;
+        p.toast();
         if chrome == 0 {
             return Ok(());
         }
@@ -506,13 +527,18 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
         if !o.counter.is_empty() {
             p.text(&o.counter, l.counter, &SECONDARY);
         }
-        if let Some((_, rows)) = &l.menu {
-            for (i, (r, (label, _))) in rows.iter().zip(ZOOM_LEVELS).enumerate() {
+        if let (Some((_, rows)), Some(menu)) = (&l.menu, o.menu) {
+            for (i, (r, label)) in rows.iter().zip(labels(menu)).enumerate() {
                 let hot = o.hover == Some(Hit::MenuItem(i));
                 if hot {
                     ctx.FillRoundedRectangle(&rounded(*r, 6.0 * o.scale), p.with(&HOVER));
                 }
-                p.text(label, *r, if hot || o.level == Some(i) { &ACTIVE } else { &SECONDARY });
+                if menu == Menu::More {
+                    let pad = (10.0 * o.scale).round();
+                    p.text_in(&fonts.title, label, Rect { x: r.x + pad, w: r.w - pad * 2.0, ..*r }, &ACTIVE);
+                } else {
+                    p.text(label, *r, if hot || o.level == Some(i) { &ACTIVE } else { &SECONDARY });
+                }
             }
         }
         ctx.PopLayer();

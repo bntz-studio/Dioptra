@@ -83,7 +83,7 @@ fn target_size(src: (u32, u32), detail: Detail, max_side: u32) -> (u32, u32) {
 }
 
 /// Aplica una orientación EXIF (1 a 8).
-fn orient(src: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
+pub fn orient(src: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
     if !(2..=8).contains(&orientation) {
         return (src, w, h);
     }

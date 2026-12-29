@@ -102,6 +102,38 @@ impl Folder {
         self.entries.get(self.index)
     }
 
+    /// Quita la foto actual y pasa a la siguiente, o a la anterior si era la última.
+    pub fn take(&mut self) -> Option<Entry> {
+        self.current()?;
+        let e = self.entries.remove(self.index);
+        self.index = self.index.min(self.entries.len().saturating_sub(1));
+        Some(e)
+    }
+
+    /// Devuelve una foto a su sitio sin cambiar la actual. Da su posición, o `None` si es de otra carpeta.
+    pub fn put_back(&mut self, e: Entry) -> Option<usize> {
+        if !e.path.parent().is_some_and(|d| same_path(d, &self.dir)) {
+            return None;
+        }
+        let name = wide(&e.path);
+        let at = self.entries.partition_point(|o| natural(&wide(&o.path), &name).is_lt());
+        if self.entries.get(at).is_some_and(|o| same_path(&o.path, &e.path)) {
+            return Some(at);
+        }
+        if at <= self.index && !self.entries.is_empty() {
+            self.index += 1;
+        }
+        self.entries.insert(at, e);
+        Some(at)
+    }
+
+    /// Quita fotos que ya no deben verse.
+    pub fn hide(&mut self, gone: impl Fn(&Path) -> bool) {
+        let before = self.entries.iter().take(self.index).filter(|e| !gone(&e.path)).count();
+        self.entries.retain(|e| !gone(&e.path));
+        self.index = before.min(self.entries.len().saturating_sub(1));
+    }
+
     /// Devuelve `false` si ya está en el extremo.
     pub fn step(&mut self, delta: isize) -> bool {
         let last = self.entries.len().saturating_sub(1);
@@ -171,6 +203,28 @@ mod tests {
         let f = Folder::open(&ten).unwrap();
         assert_eq!(names(&f), ["Foto1.jpg", "foto2.jpg", "foto10.jpg"]);
         assert_eq!(f.index, 2);
+    }
+
+    #[test]
+    fn taken_photo_goes_back_in_order() {
+        let t = TempDir::new();
+        let two = t.file("foto2.jpg");
+        t.file("Foto1.jpg");
+        t.file("foto10.jpg");
+        let mut f = Folder::open(&two).unwrap();
+        let e = f.take().unwrap();
+        assert_eq!((names(&f), f.index), (vec!["Foto1.jpg".to_string(), "foto10.jpg".into()], 1));
+        assert_eq!(f.put_back(e.clone()), Some(1));
+        assert_eq!((names(&f).len(), name(&f)), (3, "foto10.jpg".to_string()));
+        assert_eq!(f.put_back(e), Some(1), "no se duplica");
+        assert_eq!(names(&f).len(), 3);
+        assert_eq!(f.take().unwrap().path.file_name().unwrap(), "foto10.jpg");
+        assert_eq!(name(&f), "foto2.jpg");
+        assert_eq!(f.put_back(Entry { path: "D:\\otra\\a.jpg".into(), size: 1, cloud_only: false }), None);
+        f.hide(|p| p.ends_with("Foto1.jpg"));
+        assert_eq!((names(&f).len(), name(&f)), (1, "foto2.jpg".to_string()));
+        f.take();
+        assert!(f.take().is_none() && f.current().is_none());
     }
 
     #[test]

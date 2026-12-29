@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::app::{Command, Point};
 use crate::metadata::Info;
+use crate::shell::Action;
 use crate::text;
 
 const IDLE: Duration = Duration::from_secs(3);
@@ -45,6 +46,8 @@ pub enum Control {
     Favorite,
     Fullscreen,
     Info,
+    /// Menú `…`.
+    More,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +56,68 @@ pub enum Hit {
     MenuItem(usize),
     /// Foto de la tira, por su posición en la carpeta.
     Thumb(usize),
+    Undo,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Menu {
+    Zoom,
+    More,
+}
+
+/// Aviso breve, con botón si se puede deshacer.
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub rect: Rect,
+    pub label: Rect,
+    pub undo: Option<Rect>,
+}
+
+/// Lo que hay que colocar en la ventana.
+#[derive(Clone, Debug, Default)]
+pub struct Parts {
+    /// Hay una foto en el lienzo.
+    pub photo: bool,
+    pub prev: bool,
+    pub next: bool,
+    pub fullscreen: bool,
+    /// Foto actual y total.
+    pub strip: Option<(usize, usize)>,
+    /// Líneas del panel de información.
+    pub panel: Option<usize>,
+    pub menu: Option<Menu>,
+    /// Letras del aviso y si ofrece deshacer.
+    pub toast: Option<(usize, bool)>,
+}
+
+/// Coloca todo lo visible.
+pub fn compose(win: Point, scale: f32, p: &Parts) -> Layout {
+    let mut l = layout(win, scale);
+    l.items.retain(|(c, _)| match c {
+        Control::Prev => p.prev,
+        Control::Next => p.next,
+        Control::Minimize | Control::Maximize => !p.fullscreen,
+        Control::CloseWindow => true,
+        _ => p.photo,
+    });
+    if let Some((index, count)) = p.strip {
+        l.add_strip(index, count, scale);
+    }
+    if let Some((chars, undo)) = p.toast {
+        l.add_toast(chars, undo, scale);
+    }
+    if let Some(rows) = p.panel {
+        l.add_panel(rows, scale);
+    }
+    if let (true, Some(m)) = (p.photo, p.menu) {
+        l.add_menu(m, scale);
+    }
+    // Al final: lo demás se coloca respecto a la barra aunque no se vea.
+    if !p.photo {
+        l.dock = Default::default();
+        l.separators.clear();
+    }
+    l
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +131,7 @@ pub struct Layout {
     pub menu: Option<(Rect, Vec<Rect>)>,
     pub panel: Option<Panel>,
     pub strip: Option<Strip>,
+    pub toast: Option<Toast>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +153,24 @@ pub const ZOOM_LEVELS: [(&str, Option<f32>); 5] =
 
 pub fn zoom_command(item: usize) -> Command {
     ZOOM_LEVELS.get(item).and_then(|l| l.1).map_or(Command::Fit, Command::ZoomTo)
+}
+
+pub fn labels(menu: Menu) -> Vec<&'static str> {
+    match menu {
+        Menu::Zoom => ZOOM_LEVELS.iter().map(|l| l.0).collect(),
+        Menu::More => vec![text::REVEAL, text::COPY_PATH, text::WALLPAPER, text::DELETE, text::DEFAULT_APPS],
+    }
+}
+
+/// Orden de cada fila del menú `…`.
+pub fn more_command(item: usize, now: Instant) -> Option<Command> {
+    Some(match labels(Menu::More).get(item).copied()? {
+        text::REVEAL => Command::Do(Action::Reveal),
+        text::COPY_PATH => Command::Do(Action::CopyPath),
+        text::WALLPAPER => Command::Do(Action::Wallpaper),
+        text::DELETE => Command::Delete(now),
+        _ => Command::Do(Action::DefaultApps),
+    })
 }
 
 /// Posición de cada control en píxeles. `scale` es la escala de la pantalla (1.5 = 150 %).
@@ -113,6 +197,7 @@ pub fn layout(win: Point, scale: f32) -> Layout {
         Some((Control::Favorite, 36.0)),
         Some((Control::Fullscreen, 36.0)),
         Some((Control::Info, 36.0)),
+        Some((Control::More, 36.0)),
     ];
     let (pad, gap) = (px(4.0), px(9.0));
     let width = dock_items.iter().map(|i| i.map_or(gap, |(_, w)| px(w))).sum::<f32>() + pad * 2.0;
@@ -140,17 +225,22 @@ pub fn layout(win: Point, scale: f32) -> Layout {
     if counter.x + counter.w + px(8.0) > dock.x {
         counter.y = dock.y - size.1 - px(8.0);
     }
-    Layout { items, titlebar, counter, dock, separators, menu: None, panel: None, strip: None }
+    Layout { items, titlebar, counter, dock, separators, menu: None, panel: None, strip: None, toast: None }
 }
 
 impl Layout {
-    /// Añade el menú de zoom sobre su botón.
-    pub fn add_menu(&mut self, count: usize, scale: f32) {
+    /// Añade un menú sobre su botón.
+    pub fn add_menu(&mut self, menu: Menu, scale: f32) {
+        let count = labels(menu).len();
         let px = |v: f32| (v * scale).round();
-        let Some((_, anchor)) = self.items.iter().find(|(c, _)| *c == Control::ZoomMenu) else { return };
-        let (pad, row, w) = (px(4.0), px(32.0), px(112.0));
+        let (button, width) = match menu {
+            Menu::Zoom => (Control::ZoomMenu, 112.0),
+            Menu::More => (Control::More, 216.0),
+        };
+        let Some((_, anchor)) = self.items.iter().find(|(c, _)| *c == button) else { return };
+        let (pad, row, w) = (px(4.0), px(32.0), px(width));
         let h = row * count as f32 + pad * 2.0;
-        let x = (anchor.x + (anchor.w - w) / 2.0).round();
+        let x = (anchor.x + (anchor.w - w) / 2.0).round().min(self.titlebar.w - px(8.0) - w);
         let panel = Rect { x, y: self.dock.y - px(8.0) - h, w, h };
         let rows = (0..count).map(|i| Rect { x: x + pad, y: panel.y + pad + row * i as f32, w: w - pad * 2.0, h: row });
         self.menu = Some((panel, rows.collect()));
@@ -180,6 +270,22 @@ impl Layout {
         self.strip = Some(Strip { rect, thumbs });
     }
 
+    /// Añade un aviso centrado sobre la barra inferior. Va antes que el panel.
+    pub fn add_toast(&mut self, chars: usize, undo: bool, scale: f32) {
+        let px = |v: f32| (v * scale).round();
+        let (h, pad, button) = (px(40.0), px(12.0), px(76.0));
+        let extra = if undo { button + px(4.0) } else { 0.0 };
+        // Ancho aproximado del texto, sin llegar a las flechas.
+        let w = (px(chars as f32 * 7.0) + pad * 2.0 + extra).min(self.titlebar.w - px(60.0) * 2.0);
+        let x = ((self.titlebar.w - w) / 2.0).round();
+        let above = if self.counter.x + self.counter.w > x { self.counter.y } else { self.dock.y };
+        let rect = Rect { x, y: self.dock.y.min(above) - px(8.0) - h, w, h };
+        let label = Rect { x: x + pad, w: w - pad * 2.0 - extra, ..rect };
+        let side = px(4.0);
+        let undo = undo.then_some(Rect { x: x + w - side - button, y: rect.y + side, w: button, h: h - side * 2.0 });
+        self.toast = Some(Toast { rect, label, undo });
+    }
+
     /// Añade el panel de información arriba a la derecha y aparta la flecha.
     pub fn add_panel(&mut self, count: usize, scale: f32) {
         let px = |v: f32| (v * scale).round();
@@ -187,7 +293,8 @@ impl Layout {
         let (x, y) = (self.titlebar.w - px(16.0) - w, self.titlebar.h + px(8.0));
         // El contador solo estorba si llega hasta el panel.
         let above = if self.counter.x + self.counter.w > x { self.counter.y } else { self.dock.y };
-        let bottom = self.dock.y.min(above) - px(8.0);
+        let toast = self.toast.as_ref().filter(|t| t.rect.x + t.rect.w > x).map_or(f32::MAX, |t| t.rect.y);
+        let bottom = self.dock.y.min(above).min(toast) - px(8.0);
         let first = y + pad + chart + px(10.0);
         let count = count.min(((bottom - pad - first) / row).max(0.0) as usize);
         let inner = Rect { x: x + pad, y: y + pad, w: w - pad * 2.0, h: chart };
@@ -205,6 +312,9 @@ impl Layout {
         {
             return rows.iter().position(|r| r.contains(p)).map(Hit::MenuItem);
         }
+        if self.toast.as_ref().and_then(|t| t.undo).is_some_and(|r| r.contains(p)) {
+            return Some(Hit::Undo);
+        }
         if let Some((i, _)) = self.strip.as_ref().and_then(|s| s.thumbs.iter().find(|(_, r)| r.contains(p))) {
             return Some(Hit::Thumb(*i));
         }
@@ -213,6 +323,7 @@ impl Layout {
 
     fn on_panel(&self, p: Point) -> bool {
         self.menu.as_ref().is_some_and(|(r, _)| r.contains(p)) || self.dock.contains(p)
+            || self.toast.as_ref().is_some_and(|t| t.rect.contains(p))
             || self.strip.as_ref().is_some_and(|s| s.rect.contains(p))
             || self.panel.as_ref().is_some_and(|i| i.rect.contains(p))
             || self.hit(p).is_some()
@@ -258,7 +369,7 @@ pub enum Press {
 pub struct Ui {
     pub fader: Fader,
     pub hover: Option<Hit>,
-    pub menu_open: bool,
+    pub menu: Option<Menu>,
     /// La tira apareció al acercar el ratón al borde inferior.
     pub peek: bool,
     pressed: Option<Hit>,
@@ -267,11 +378,16 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(now: Instant) -> Ui {
-        Ui { fader: Fader::new(now), hover: None, menu_open: false, peek: false, pressed: None, mouse: None }
+        Ui { fader: Fader::new(now), hover: None, menu: None, peek: false, pressed: None, mouse: None }
+    }
+
+    /// Abre un menú, o lo cierra si ya estaba abierto.
+    pub fn toggle_menu(&mut self, menu: Menu) {
+        self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
     }
 
     pub fn held(&self) -> bool {
-        self.hover.is_some() || self.menu_open
+        self.hover.is_some() || self.menu.is_some()
     }
 
     pub fn opacity(&self, now: Instant) -> f32 {
@@ -318,13 +434,14 @@ impl Ui {
         let visible = self.visible(now);
         self.fader.activity(now);
         self.pressed = None;
-        if !visible {
+        let hit = l.hit(p);
+        // El aviso no se oculta con los controles.
+        if !visible && hit != Some(Hit::Undo) {
             return Press::Used;
         }
-        let hit = l.hit(p);
-        if self.menu_open && !matches!(hit, Some(Hit::MenuItem(_) | Hit::Control(Control::ZoomMenu))) {
+        if self.menu.is_some() && !matches!(hit, Some(Hit::MenuItem(_) | Hit::Control(Control::ZoomMenu | Control::More))) {
             // Un clic fuera solo cierra el menú.
-            self.menu_open = l.menu.as_ref().is_some_and(|(r, _)| r.contains(p));
+            self.menu = self.menu.filter(|_| l.menu.as_ref().is_some_and(|(r, _)| r.contains(p)));
             return Press::Used;
         }
         self.pressed = hit;
@@ -417,7 +534,7 @@ mod tests {
                 let of = |c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
                 let window: Vec<Rect> = [Control::Minimize, Control::Maximize, Control::CloseWindow].map(of).into();
                 let dock: Vec<Rect> =
-                    [Control::ZoomOut, Control::ZoomMenu, Control::ZoomIn, Control::Rotate, Control::Favorite, Control::Info, Control::Fullscreen].map(of).into();
+                    [Control::ZoomOut, Control::ZoomMenu, Control::ZoomIn, Control::Rotate, Control::Favorite, Control::Info, Control::Fullscreen, Control::More].map(of).into();
                 let free = [l.titlebar, l.dock, l.counter, of(Control::Prev), of(Control::Next)];
                 for group in [&window[..], &dock[..], &free[..]] {
                     for (i, a) in group.iter().enumerate() {
@@ -579,10 +696,10 @@ mod tests {
     fn zoom_menu_opens_above_dock_and_picks() {
         let t = Instant::now();
         let mut u = Ui::new(t);
-        u.menu_open = true;
+        u.menu = Some(Menu::Zoom);
         for (win, s) in [(WIN, 1.0), ((960.0, 720.0), 2.0)] {
             let mut l = layout(win, s);
-            l.add_menu(ZOOM_LEVELS.len(), s);
+            l.add_menu(Menu::Zoom, s);
             let (panel, items) = l.menu.clone().unwrap();
             assert!(!panel.overlaps(&l.dock) && !panel.overlaps(&l.titlebar), "{panel:?}");
             assert_eq!(items.len(), ZOOM_LEVELS.len());
@@ -598,12 +715,106 @@ mod tests {
     fn click_outside_closes_the_menu_only() {
         let t = Instant::now();
         let mut u = Ui::new(t);
-        u.menu_open = true;
+        u.menu = Some(Menu::Zoom);
         let mut l = layout(WIN, 1.0);
-        l.add_menu(5, 1.0);
+        l.add_menu(Menu::Zoom, 1.0);
         let next = at(&l, Control::Next);
         assert_eq!(u.press(t, next, &l), Press::Used);
-        assert!(!u.menu_open);
+        assert_eq!(u.menu, None);
         assert_eq!(u.release(next, &l), None);
+    }
+
+    fn parts() -> Parts {
+        Parts { photo: true, prev: true, next: true, ..Default::default() }
+    }
+
+    #[test]
+    fn strip_and_panel_stay_put_while_loading() {
+        for s in [1.0, 1.5] {
+            let ready = Parts { strip: Some((5, 20)), panel: Some(7), ..parts() };
+            let loading = Parts { photo: false, ..ready.clone() };
+            let (a, b) = (compose((960.0 * s, 700.0 * s), s, &ready), compose((960.0 * s, 700.0 * s), s, &loading));
+            assert_eq!(a.strip.unwrap().rect, b.strip.unwrap().rect);
+            assert_eq!(a.panel.unwrap().rect, b.panel.unwrap().rect);
+            assert_eq!(b.dock, Rect::default());
+        }
+    }
+
+    #[test]
+    fn toast_never_covers_anything() {
+        for win in [(480.0, 360.0), (960.0, 600.0), (3840.0, 2160.0)] {
+            for s in [1.0, 1.5, 2.0] {
+                for (photo, strip, panel) in [(true, None, None), (true, Some((3, 90)), Some(7)), (false, None, None), (false, Some((3, 90)), Some(7))] {
+                    for (chars, undo) in [(text::DELETED.chars().count(), true), (text::NO_BIN.chars().count(), false)] {
+                        let p = Parts { photo, strip, panel, toast: Some((chars, undo)), ..parts() };
+                        let l = compose((win.0 * s, win.1 * s), s, &p);
+                        let t = l.toast.clone().unwrap();
+                        let mut others = vec![l.titlebar, l.counter];
+                        others.extend(photo.then_some(l.dock));
+                        others.extend(l.panel.iter().map(|p| p.rect));
+                        others.extend(l.strip.iter().map(|p| p.rect));
+                        others.extend(l.items.iter().filter(|(c, _)| matches!(c, Control::Prev | Control::Next)).map(|i| i.1));
+                        // En la ventana mínima no cabe todo: ahí el aviso tapa el panel unos segundos.
+                        if win.0 < 500.0 && panel.is_some() {
+                            others.clear();
+                        }
+                        for r in others {
+                            assert!(!t.rect.overlaps(&r), "{win:?} {s} {p:?} {t:?} {r:?}");
+                        }
+                        assert!(t.rect.x >= 0.0 && t.rect.x + t.rect.w <= win.0 * s);
+                        assert_eq!(t.undo.is_some(), undo);
+                        if let Some(r) = t.undo {
+                            assert!(t.rect.contains(center(r)) && !r.overlaps(&t.label));
+                            assert_eq!(l.hit(center(r)), Some(Hit::Undo));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn undo_works_even_with_hidden_controls() {
+        let t = Instant::now();
+        let mut u = Ui::new(t);
+        let l = compose(WIN, 1.0, &Parts { toast: Some((14, true)), ..parts() });
+        let p = center(l.toast.as_ref().unwrap().undo.unwrap());
+        assert_eq!(u.press(t + ms(9000), p, &l), Press::Used);
+        assert_eq!(u.release(p, &l), Some(Hit::Undo));
+    }
+
+    #[test]
+    fn more_menu_stays_inside_and_runs_the_five_actions() {
+        for win in [(480.0, 360.0), (1920.0, 1200.0)] {
+            for s in [1.0, 1.5] {
+                let l = compose((win.0 * s, win.1 * s), s, &Parts { menu: Some(Menu::More), ..parts() });
+                let (r, rows) = l.menu.unwrap();
+                assert!(r.x >= 0.0 && r.x + r.w <= win.0 * s && r.y >= l.titlebar.h && r.y + r.h <= l.dock.y);
+                assert_eq!(rows.len(), 5);
+            }
+        }
+        let t = Instant::now();
+        assert_eq!(labels(Menu::More), [text::REVEAL, text::COPY_PATH, text::WALLPAPER, text::DELETE, text::DEFAULT_APPS]);
+        assert!(matches!(more_command(0, t), Some(Command::Do(Action::Reveal))));
+        assert!(matches!(more_command(1, t), Some(Command::Do(Action::CopyPath))));
+        assert!(matches!(more_command(2, t), Some(Command::Do(Action::Wallpaper))));
+        assert!(matches!(more_command(3, t), Some(Command::Delete(_))));
+        assert!(matches!(more_command(4, t), Some(Command::Do(Action::DefaultApps))));
+        assert!(more_command(5, t).is_none());
+    }
+
+    #[test]
+    fn more_button_closes_its_menu_and_replaces_the_other() {
+        let t = Instant::now();
+        let mut u = Ui::new(t);
+        u.toggle_menu(Menu::Zoom);
+        u.toggle_menu(Menu::More);
+        assert_eq!(u.menu, Some(Menu::More));
+        let l = compose(WIN, 1.0, &Parts { menu: u.menu, ..parts() });
+        let p = at(&l, Control::More);
+        u.press(t, p, &l);
+        assert_eq!(u.release(p, &l), Some(Hit::Control(Control::More)));
+        u.toggle_menu(Menu::More);
+        assert_eq!(u.menu, None);
     }
 }

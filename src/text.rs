@@ -6,6 +6,22 @@ pub const UNSUPPORTED: &str = "No se puede abrir este formato";
 pub const CORRUPT: &str = "No se pudo leer esta foto";
 pub const MISSING: &str = "La foto ya no está aquí";
 pub const FIT: &str = "Ajustar";
+pub const DELETED: &str = "Foto eliminada";
+pub const UNDO: &str = "Deshacer";
+pub const NO_BIN: &str = "Esta unidad no tiene Papelera: la foto no se borró";
+pub const IN_USE: &str = "Otra aplicación está usando la foto: no se borró";
+pub const NOT_DELETED: &str = "No se pudo eliminar la foto";
+pub const COPIED: &str = "Imagen copiada";
+pub const PATH_COPIED: &str = "Ruta copiada";
+pub const NOT_COPIED: &str = "No se pudo copiar";
+pub const WALLPAPER_SET: &str = "Fondo de pantalla cambiado";
+pub const NOT_DONE: &str = "Windows no pudo completar la acción";
+/// Opciones del menú `…`.
+pub const REVEAL: &str = "Abrir en el Explorador";
+pub const COPY_PATH: &str = "Copiar ruta";
+pub const WALLPAPER: &str = "Fondo de pantalla";
+pub const DELETE: &str = "Eliminar";
+pub const DEFAULT_APPS: &str = "Aplicaciones predeterminadas";
 /// Etiquetas del panel de información.
 pub const CAMERA: &str = "Cámara";
 pub const LENS: &str = "Lente";

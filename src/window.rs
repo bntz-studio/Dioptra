@@ -31,10 +31,11 @@ use crate::folder::{Entry, Folder};
 use crate::metadata::{self, Info};
 use crate::overlay::{Overlay, Thumb};
 use crate::render::{Renderer, is_lost};
-use crate::store::Store;
+use crate::shell::{self, Action, RecycleError, Reply};
+use crate::store::{self, Store};
 use crate::text;
 use crate::thumbs::{Thumbs, thumbnail};
-use crate::ui::{self, Control, Hit, Layout, Press, Ui, ZOOM_LEVELS};
+use crate::ui::{self, Control, Hit, Layout, Menu, Parts, Press, Ui, ZOOM_LEVELS};
 use crate::worker::{Done, Pool};
 
 const WM_EVENTS: u32 = WM_APP + 1;
@@ -42,6 +43,7 @@ const WM_OPEN_DIALOG: u32 = WM_APP + 2;
 const TIMER_CLOUD: usize = 1;
 const TIMER_BENCH: usize = 2;
 const TIMER_UI: usize = 3;
+const TIMER_NOTICE: usize = 4;
 const CLOUD_WAIT_MS: u32 = 500;
 const BENCH_STEPS: usize = 10;
 /// Datos del panel mientras no se sabe cuántos tiene la foto.
@@ -58,6 +60,8 @@ enum Event {
     Info(PathBuf, Box<Info>),
     Screen(Screen),
     Thumb(Entry, Option<Arc<Picture>>),
+    Recycled(PathBuf, std::result::Result<(), RecycleError>),
+    Reply(Reply),
 }
 
 #[derive(Clone)]
@@ -102,6 +106,10 @@ struct Viewer {
     pool: Pool,
     info: Pool<InfoJob>,
     saver: Pool<Store>,
+    /// Un solo hilo: lo último que se copia es lo que queda.
+    actions: Pool<(Action, PathBuf, u8)>,
+    /// Hilos que mueven archivos a la Papelera. Se esperan antes de salir.
+    recycling: Vec<std::thread::JoinHandle<()>>,
     thumbs: Thumbs,
     thumb_pool: Pool<(Entry, u32)>,
     /// Últimas miniaturas pedidas.
@@ -151,30 +159,19 @@ impl Viewer {
 
     /// Controles que tienen sentido ahora mismo.
     fn layout(&self, win: Point, scale: f32) -> Layout {
-        let mut l = ui::layout(win, scale);
-        let photo = matches!(self.app.canvas, Canvas::Photo(_));
-        let (first, last) = self.app.folder.as_ref().map_or((true, true), |f| (f.index == 0, self.app.at_end()));
-        l.items.retain(|(c, _)| match c {
-            Control::Prev => !first,
-            Control::Next => !last,
-            Control::Minimize | Control::Maximize => !self.app.fullscreen,
-            Control::CloseWindow => true,
-            _ => photo,
-        });
-        if !photo {
-            l.dock = Default::default();
-            l.separators.clear();
-        }
-        if let (true, Some(f)) = (self.has_strip(), &self.app.folder) {
-            l.add_strip(f.index, f.entries.len(), scale);
-        }
-        if self.app.panel && matches!(self.app.canvas, Canvas::Photo(_) | Canvas::Loading) {
-            l.add_panel(self.app.last_info().map_or(ALL_ROWS, |i| ui::info_rows(i).len()), scale);
-        }
-        if photo && self.ui.menu_open {
-            l.add_menu(ZOOM_LEVELS.len(), scale);
-        }
-        l
+        let folder = self.app.folder.as_ref();
+        let panel = self.app.panel && matches!(self.app.canvas, Canvas::Photo(_) | Canvas::Loading);
+        let parts = Parts {
+            photo: matches!(self.app.canvas, Canvas::Photo(_)),
+            prev: folder.is_some_and(|f| f.index > 0),
+            next: folder.is_some() && !self.app.at_end(),
+            fullscreen: self.app.fullscreen,
+            strip: folder.filter(|_| self.has_strip()).map(|f| (f.index, f.entries.len())),
+            panel: panel.then(|| self.app.last_info().map_or(ALL_ROWS, |i| ui::info_rows(i).len())),
+            menu: self.ui.menu,
+            toast: self.app.notice().map(|(t, undo)| (t.chars().count(), undo)),
+        };
+        ui::compose(win, scale, &parts)
     }
 
     fn overlay(&self, win: Point, scale: f32, maximized: bool, opacity: f32) -> Overlay {
@@ -212,6 +209,8 @@ impl Viewer {
                 .filter(|f| !f.entries.is_empty())
                 .map_or(String::new(), |f| format!("{} / {}", f.index + 1, f.entries.len())),
             zoom: format!("{:.0} %", app.view.zoom * 100.0),
+            menu: self.ui.menu,
+            notice: app.notice().map_or("", |n| n.0),
             level,
             maximized,
             fullscreen: app.fullscreen,
@@ -263,6 +262,21 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
             }
             Effect::Inspect(path, pic) => drop(with(hwnd, |v| v.info.set_wanted(vec![InfoJob { path, pic }]))),
             Effect::Save => drop(with(hwnd, |v| v.saver.set_wanted(vec![v.app.store.clone()]))),
+            Effect::Do(action, path, turns) => {
+                with(hwnd, |v| v.actions.set_wanted(vec![(action, path, turns)]));
+            }
+            Effect::Recycle(path) => drop(with(hwnd, |v| {
+                let mail = v.mail.clone();
+                v.recycling.retain(|t| !t.is_finished());
+                v.recycling.push(std::thread::spawn(move || {
+                    let result = shell::recycle(&path);
+                    mail.send(Event::Recycled(path, result));
+                }));
+            })),
+            Effect::WaitNotice(time) => {
+                // SAFETY: temporizador de una ventana propia. Reemplaza al anterior.
+                unsafe { SetTimer(Some(hwnd), TIMER_NOTICE, time.as_millis() as u32 + 10, None) };
+            }
             Effect::Animate => invalidate(hwnd),
             Effect::SetFullscreen(on) => set_fullscreen(hwnd, on),
             Effect::Redraw => {
@@ -396,17 +410,28 @@ fn release(hwnd: HWND, p: Point) {
     let command = match hit.flatten() {
         None => return,
         Some(Hit::MenuItem(i)) => {
-            with(hwnd, |v| {
-                v.ui.menu_open = false;
+            let menu = with(hwnd, |v| {
                 v.ui.hover = None;
+                v.ui.menu.take()
             });
             invalidate(hwnd);
-            ui::zoom_command(i)
+            match menu.flatten() {
+                Some(Menu::More) => match ui::more_command(i, Instant::now()) {
+                    Some(c) => c,
+                    None => return,
+                },
+                _ => ui::zoom_command(i),
+            }
+        }
+        Some(Hit::Undo) => {
+            with(hwnd, |v| v.ui.hover = None);
+            Command::Undo
         }
         Some(Hit::Thumb(i)) => Command::GoTo(i),
         Some(Hit::Control(c)) => match c {
-            Control::ZoomMenu => {
-                with(hwnd, |v| v.ui.menu_open = !v.ui.menu_open);
+            Control::ZoomMenu | Control::More => {
+                let menu = if c == Control::More { Menu::More } else { Menu::Zoom };
+                with(hwnd, |v| v.ui.toggle_menu(menu));
                 invalidate(hwnd);
                 return;
             }
@@ -445,7 +470,7 @@ fn paint(hwnd: HWND) {
     with(hwnd, |v| {
         let opacity = v.ui.opacity(now);
         let first = !v.started && matches!(v.app.canvas, Canvas::Loading | Canvas::Photo(_));
-        let overlay = ((opacity > 0.0 || v.app.panel || v.has_strip()) && !first).then(|| v.overlay(win, s, maximized, opacity));
+        let overlay = ((opacity > 0.0 || v.app.panel || v.has_strip() || v.app.notice().is_some()) && !first).then(|| v.overlay(win, s, maximized, opacity));
         animating |= opacity > 0.0 && opacity < 1.0;
         if matches!(v.app.canvas, Canvas::Photo(_) | Canvas::Message(_)) && !v.started {
             v.started = true;
@@ -577,6 +602,13 @@ fn drain(hwnd: HWND) {
             Event::Thumb(e, p) => {
                 with(hwnd, |v| v.thumbs.insert(e, p));
                 invalidate(hwnd);
+            }
+            Event::Recycled(p, r) => send(hwnd, Command::Recycled(p, r, Instant::now())),
+            Event::Reply(Reply::Done) => {}
+            Event::Reply(Reply::Notice(n)) => send(hwnd, Command::Notify(n, Instant::now())),
+            Event::Reply(Reply::Copy(clip, done)) => {
+                let n = if clip.publish(Some(hwnd)).is_ok() { done } else { text::NOT_COPIED };
+                send(hwnd, Command::Notify(n, Instant::now()));
             }
             Event::Screen(s) => {
                 if with(hwnd, |v| std::mem::replace(&mut v.screen, s.clone()) != s) == Some(true) {
@@ -814,6 +846,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                     TIMER_UI => ui_timer(hwnd),
+                    TIMER_NOTICE => {
+                        let _ = KillTimer(Some(hwnd), TIMER_NOTICE);
+                        send(hwnd, Command::Expire(Instant::now()));
+                    }
                     TIMER_BENCH => bench_tick(hwnd),
                     _ => {}
                 }
@@ -825,7 +861,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     VK_RIGHT => send(hwnd, Command::Next),
                     VK_LEFT => send(hwnd, Command::Prev),
                     VK_ESCAPE => {
-                        if with(hwnd, |v| std::mem::take(&mut v.ui.menu_open)) == Some(true) {
+                        if with(hwnd, |v| v.ui.menu.take().is_some()) == Some(true) {
                             invalidate(hwnd);
                         } else {
                             send(hwnd, Command::Escape);
@@ -839,6 +875,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         send(hwnd, Command::Favorite);
                         arm_ui_timer(hwnd);
                     }
+                    VK_DELETE if lp.0 & KEY_REPEAT == 0 => {
+                        with(hwnd, |v| v.ui.menu = None);
+                        send(hwnd, Command::Delete(Instant::now()));
+                    }
+                    VK_Z if ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Undo),
+                    VK_C if ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Do(Action::CopyImage)),
                     VK_T if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleStrip),
                     VK_I if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleInfo),
                     VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
@@ -871,6 +913,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                return LRESULT(0);
+            }
+            // Alt+F4 y la barra de tareas también deben terminar lo pendiente.
+            WM_CLOSE => {
+                send(hwnd, Command::Close);
                 return LRESULT(0);
             }
             WM_DESTROY => {
@@ -915,11 +962,18 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             |(e, side): &(Entry, u32)| thumbnail(e, *side).map(Arc::new),
             move |(e, _), r| to.send(Event::Thumb(e, r.flatten())),
         );
-        let store = std::thread::spawn(|| match std::env::var_os("LOCALAPPDATA") {
-            Some(dir) => Store::load(PathBuf::from(dir).join("Visor").join("visor.json")),
+        let store = std::thread::spawn(|| match store::data_dir() {
+            Some(dir) => Store::load(dir.join("visor.json")),
             None => Store::default(),
         });
         let saver = Pool::start(1, false, |s: &Store| s.save().is_ok(), |_, _| {});
+        let to = mail.clone();
+        let actions = Pool::start(
+            1,
+            false,
+            |(action, path, turns): &(Action, PathBuf, u8)| shell::perform(*action, path, *turns),
+            move |_, r| to.send(Event::Reply(r.unwrap_or(Reply::Notice(text::NOT_DONE)))),
+        );
         let mut app = App::new(fit);
         // La foto se empieza a decodificar antes de crear la ventana.
         let mut start = Vec::new();
@@ -963,7 +1017,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         app.set_store(store.join().unwrap_or_default());
         let bench = bench.then(Bench::default);
         let mail_hwnd = mail.hwnd.clone();
-        let viewer = Box::new(RefCell::new(Viewer { app, pool, info, saver, thumbs: Thumbs::default(), thumb_pool, thumbs_asked: Vec::new(), screen: None, monitor, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
+        let viewer = Box::new(RefCell::new(Viewer { app, pool, info, saver, actions, recycling: Vec::new(), thumbs: Thumbs::default(), thumb_pool, thumbs_asked: Vec::new(), screen: None, monitor, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *viewer as isize);
         mail_hwnd.store(hwnd.0 as isize, Ordering::Release);
 
@@ -998,9 +1052,16 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // La ventana ya no está, pero lo eliminado tiene que llegar a la Papelera.
+        let v = &mut *viewer.borrow_mut();
+        v.recycling.drain(..).for_each(|t| drop(t.join()));
+        while let Ok(e) = v.inbox.try_recv() {
+            if let Event::Recycled(p, r) = e {
+                v.app.run(Command::Recycled(p, r, Instant::now()));
+            }
+        }
         // Los últimos cambios no pueden depender de un hilo que termina con el programa.
-        let _ = viewer.borrow().app.store.save();
-        drop(viewer);
+        let _ = v.app.store.save();
     }
     Ok(())
 }

@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use crate::cache::{Cache, Key, wanted};
 use crate::decode::{DecodeError, Detail, Picture};
-use crate::folder::{Folder, same_path};
+use crate::folder::{Entry, Folder, same_path};
 use crate::metadata::Info;
+use crate::shell::{Action, RecycleError};
 use crate::store::Store;
 use crate::text;
 use crate::view::View;
@@ -16,6 +17,8 @@ use crate::worker::Done;
 
 const CACHE_BYTES: usize = 64 << 20;
 const ZOOM_TIME: Duration = Duration::from_millis(120);
+pub const UNDO_TIME: Duration = Duration::from_secs(6);
+const NOTICE_TIME: Duration = Duration::from_secs(4);
 const BUTTON_FACTOR: f32 = 1.25;
 
 /// Posición en píxeles de la ventana.
@@ -48,6 +51,17 @@ pub enum Command {
     /// Gira la vista 90° en sentido horario. No cambia el archivo.
     Rotate,
     Favorite,
+    /// Quita la foto visible. Irá a la Papelera si no se deshace.
+    Delete(Instant),
+    Undo,
+    /// Resultado de `Effect::Recycle`.
+    Recycled(PathBuf, Result<(), RecycleError>, Instant),
+    /// Venció el plazo de `Effect::WaitNotice`.
+    Expire(Instant),
+    /// Muestra un aviso breve.
+    Notify(&'static str, Instant),
+    /// Acción de Windows sobre la foto visible.
+    Do(Action),
     /// Muestra u oculta la tira de miniaturas.
     ToggleStrip,
     /// Va a una foto por su posición en la carpeta.
@@ -71,6 +85,12 @@ pub enum Effect {
     /// Hay que llamar a `tick` en cada fotograma.
     Animate,
     SetFullscreen(bool),
+    /// Mover el archivo a la Papelera. Responde con `Recycled`.
+    Recycle(PathBuf),
+    /// Llamar a `Expire` cuando pase este tiempo. Reemplaza al anterior.
+    WaitNotice(Duration),
+    /// Acción, foto y cuartos de vuelta.
+    Do(Action, PathBuf, u8),
     Quit,
 }
 
@@ -112,6 +132,12 @@ pub struct App {
     opening: Option<PathBuf>,
     /// Foto en la nube cuya descarga ya se aceptó.
     accepted: Option<PathBuf>,
+    /// Foto eliminada que aún se puede recuperar, y cuándo se eliminó.
+    pending: Option<(Entry, Instant)>,
+    /// Fotos que Windows está moviendo a la Papelera.
+    recycling: Vec<Entry>,
+    /// Aviso y hasta cuándo se muestra.
+    notice: Option<(&'static str, Instant)>,
 }
 
 impl App {
@@ -134,6 +160,9 @@ impl App {
             cache: Cache::new(CACHE_BYTES),
             opening: None,
             accepted: None,
+            pending: None,
+            recycling: Vec::new(),
+            notice: None,
         }
     }
 
@@ -164,6 +193,8 @@ impl App {
             Command::Next => self.step(1),
             Command::Prev => self.step(-1),
             Command::Open(path) => {
+                // Si se vuelve a abrir la foto eliminada, es que se quiere conservar.
+                self.pending.take_if(|(e, _)| same_path(&e.path, &path));
                 self.folder = None;
                 self.canvas = Canvas::Loading;
                 self.shown = None;
@@ -180,7 +211,8 @@ impl App {
                     return Vec::new();
                 }
                 // Si falla, la decodificación ya informa del problema.
-                let Ok(folder) = result else { return Vec::new() };
+                let Ok(mut folder) = result else { return Vec::new() };
+                self.hide_deleted(&mut folder);
                 self.opening = None;
                 self.accepted = folder.current().map(|e| e.path.clone());
                 self.folder = Some(folder);
@@ -233,6 +265,73 @@ impl App {
                 self.store.toggle_favorite(&k.path);
                 vec![Effect::Save, Effect::Redraw]
             }
+            Command::Delete(now) => {
+                let visible = self.shown.is_some() && self.photo_size().is_some();
+                let Some(entry) = self.folder.as_mut().filter(|_| visible).and_then(Folder::take) else {
+                    return Vec::new();
+                };
+                let mut effects = self.commit();
+                self.pending = Some((entry, now));
+                effects.extend(self.show());
+                effects.extend(self.wait(now));
+                effects
+            }
+            Command::Undo => {
+                let Some((entry, _)) = self.pending.take() else { return Vec::new() };
+                let Some(f) = self.folder.as_mut() else { return vec![Effect::Redraw] };
+                let Some(i) = f.put_back(entry) else { return vec![Effect::Redraw] };
+                f.index = i;
+                self.show()
+            }
+            Command::Recycled(path, result, now) => {
+                let Some(i) = self.recycling.iter().position(|e| e.path == path) else { return Vec::new() };
+                let entry = self.recycling.remove(i);
+                let Err(e) = result else {
+                    self.store.forget(&path);
+                    return vec![Effect::Save];
+                };
+                let text = match e {
+                    RecycleError::NoRecycleBin => text::NO_BIN,
+                    RecycleError::InUse => text::IN_USE,
+                    RecycleError::Other => text::NOT_DELETED,
+                };
+                self.notice = Some((text, now + NOTICE_TIME));
+                let back = self.folder.as_mut().and_then(|f| f.put_back(entry));
+                let mut effects = match back {
+                    // Era la única foto de la carpeta.
+                    Some(_) if self.shown.is_none() && matches!(self.canvas, Canvas::Empty) => self.show(),
+                    Some(_) => self.request(),
+                    None => Vec::new(),
+                };
+                effects.push(Effect::Redraw);
+                effects.extend(self.wait(now));
+                effects
+            }
+            Command::Expire(now) => {
+                let mut effects = Vec::new();
+                if self.pending.as_ref().is_some_and(|(_, at)| now >= *at + UNDO_TIME) {
+                    effects = self.commit();
+                    effects.push(Effect::Redraw);
+                    // Este aviso esperaba a que se fuera el de deshacer.
+                    if let Some((_, until)) = &mut self.notice {
+                        *until = now + NOTICE_TIME;
+                    }
+                } else if self.pending.is_none() && self.notice.take_if(|(_, until)| now >= *until).is_some() {
+                    effects.push(Effect::Redraw);
+                }
+                effects.extend(self.wait(now));
+                effects
+            }
+            Command::Notify(text, now) => {
+                self.notice = Some((text, now + NOTICE_TIME));
+                let mut effects = vec![Effect::Redraw];
+                effects.extend(self.wait(now));
+                effects
+            }
+            Command::Do(action) => match &self.shown {
+                Some(k) if self.photo_size().is_some() => vec![Effect::Do(action, k.path.clone(), self.turns())],
+                _ => Vec::new(),
+            },
             Command::ToggleStrip => {
                 self.strip = !self.strip;
                 self.store.set_strip_visible(self.strip);
@@ -253,7 +352,11 @@ impl App {
                 effects
             }
             Command::Escape if self.fullscreen => self.run(Command::Fullscreen),
-            Command::Escape | Command::Close => vec![Effect::Quit],
+            Command::Escape | Command::Close => {
+                let mut effects = self.commit();
+                effects.push(Effect::Quit);
+                effects
+            }
         }
     }
 
@@ -277,6 +380,40 @@ impl App {
     fn refit(&mut self) {
         if let Some(img) = self.photo_size() {
             self.view = View::fitted(img, self.win);
+        }
+    }
+
+    /// Aviso visible y si ofrece deshacer.
+    pub fn notice(&self) -> Option<(&'static str, bool)> {
+        match &self.pending {
+            Some(_) => Some((text::DELETED, true)),
+            None => self.notice.map(|(t, _)| (t, false)),
+        }
+    }
+
+    /// Ya no se puede deshacer: la foto eliminada va a la Papelera.
+    fn commit(&mut self) -> Vec<Effect> {
+        let Some((entry, _)) = self.pending.take() else { return Vec::new() };
+        let path = entry.path.clone();
+        self.recycling.push(entry);
+        vec![Effect::Recycle(path)]
+    }
+
+    /// Cuánto falta para que cambie el aviso visible.
+    fn wait(&self, now: Instant) -> Option<Effect> {
+        let until = match (&self.pending, &self.notice) {
+            (Some((_, at)), _) => *at + UNDO_TIME,
+            (None, Some((_, until))) => *until,
+            _ => return None,
+        };
+        Some(Effect::WaitNotice(until.saturating_duration_since(now)))
+    }
+
+    /// Las fotos eliminadas siguen en el disco un momento, pero no se muestran.
+    fn hide_deleted(&self, folder: &mut Folder) {
+        let gone: Vec<&Path> = self.pending.iter().map(|(e, _)| e).chain(&self.recycling).map(|e| e.path.as_path()).collect();
+        if !gone.is_empty() {
+            folder.hide(|p| gone.iter().any(|g| same_path(g, p)));
         }
     }
 
@@ -353,7 +490,8 @@ impl App {
         if self.folder.as_mut().is_some_and(|f| f.step(delta)) { self.show() } else { Vec::new() }
     }
 
-    fn refreshed(&mut self, fresh: Folder) -> Vec<Effect> {
+    fn refreshed(&mut self, mut fresh: Folder) -> Vec<Effect> {
+        self.hide_deleted(&mut fresh);
         // Un archivo recién abierto tiene su propia lista en camino.
         let Some(old) = self.folder.as_ref() else { return Vec::new() };
         let before = old.current().map(|e| e.path.clone());
@@ -961,6 +1099,190 @@ mod tests {
         let mut b = App::new(FIT);
         b.set_store(a.store.clone());
         assert!(b.panel && b.strip);
+    }
+
+    fn index(a: &App) -> usize {
+        a.folder.as_ref().unwrap().index
+    }
+    fn names(a: &App) -> Vec<PathBuf> {
+        a.folder.as_ref().unwrap().entries.iter().map(|e| e.path.clone()).collect()
+    }
+    fn all(ids: &[usize]) -> Vec<PathBuf> {
+        ids.iter().map(|i| path(*i)).collect()
+    }
+    fn secs(t: Instant, s: f32) -> Instant {
+        t + Duration::from_secs_f32(s)
+    }
+
+    #[test]
+    fn delete_hides_the_photo_but_does_not_touch_the_file() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        let e = a.run(Command::Delete(t));
+        assert_eq!(names(&a), all(&[0, 1, 2, 4, 5, 6, 7, 8]));
+        assert_eq!(a.current_path(), Some(path(4).as_path()));
+        assert!(e.contains(&Effect::WaitNotice(UNDO_TIME)));
+        assert!(!e.iter().any(|e| matches!(e, Effect::Recycle(_))));
+        assert_eq!(a.notice(), Some((text::DELETED, true)));
+    }
+
+    #[test]
+    fn undo_restores_position() {
+        for i in [0, 3, 8] {
+            let (mut a, t) = (app(i, &[]), Instant::now());
+            a.run(Command::Delete(t));
+            a.run(Command::Prev);
+            assert!(a.run(Command::Undo).contains(&Effect::Redraw));
+            assert_eq!((index(&a), names(&a).len()), (i, 9));
+            assert_eq!(a.current_path(), Some(path(i).as_path()));
+            assert_eq!(a.notice(), None);
+            assert!(a.run(Command::Expire(secs(t, 7.0))).iter().all(|e| !matches!(e, Effect::Recycle(_))));
+        }
+    }
+
+    #[test]
+    fn expires_after_6s() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        a.run(Command::Delete(t));
+        let e = a.run(Command::Expire(secs(t, 5.0)));
+        assert_eq!(e, [Effect::WaitNotice(Duration::from_secs(1))]);
+        let e = a.run(Command::Expire(secs(t, 6.0)));
+        assert!(e.contains(&Effect::Recycle(path(3))) && e.contains(&Effect::Redraw));
+        assert_eq!(a.notice(), None);
+        assert!(a.run(Command::Undo).is_empty());
+    }
+
+    #[test]
+    fn second_delete_commits_first() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        a.run(Command::Delete(t));
+        a.on_done(done(4));
+        let e = a.run(Command::Delete(secs(t, 1.0)));
+        assert!(e.contains(&Effect::Recycle(path(3))) && !e.contains(&Effect::Recycle(path(4))));
+        // El temporizador de la primera no acorta el plazo de la segunda.
+        assert_eq!(a.run(Command::Expire(secs(t, 6.0))), [Effect::WaitNotice(Duration::from_secs(1))]);
+        a.run(Command::Undo);
+        assert_eq!(names(&a), all(&[0, 1, 2, 4, 5, 6, 7, 8]));
+    }
+
+    #[test]
+    fn close_commits_pending() {
+        for cmd in [Command::Close, Command::Escape] {
+            let mut a = app(3, &[]);
+            a.run(Command::Delete(Instant::now()));
+            assert_eq!(a.run(cmd), [Effect::Recycle(path(3)), Effect::Quit]);
+        }
+    }
+
+    #[test]
+    fn failure_returns_photo_and_shows_message() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        a.run(Command::Delete(t));
+        a.run(Command::Expire(secs(t, 6.0)));
+        let e = a.run(Command::Recycled(path(3), Err(RecycleError::NoRecycleBin), secs(t, 7.0)));
+        assert_eq!(names(&a).len(), 9);
+        // Vuelve a la lista sin cambiar la foto que se está viendo.
+        assert_eq!(a.current_path(), Some(path(4).as_path()));
+        assert_eq!(a.notice(), Some((text::NO_BIN, false)));
+        assert!(e.contains(&Effect::Redraw) && e.contains(&Effect::WaitNotice(NOTICE_TIME)));
+        assert!(a.run(Command::Expire(secs(t, 11.0))).contains(&Effect::Redraw));
+        assert_eq!(a.notice(), None);
+    }
+
+    #[test]
+    fn refresh_does_not_reinsert_pending() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        a.run(Command::Delete(t));
+        a.run(Command::Refreshed(folder(0..9, 4, &[])));
+        assert_eq!((names(&a).len(), a.current_path()), (8, Some(path(4).as_path())));
+        // Tampoco mientras Windows la está moviendo.
+        a.run(Command::Expire(secs(t, 6.0)));
+        a.run(Command::Refreshed(folder(0..9, 4, &[])));
+        assert_eq!((names(&a).len(), a.current_path()), (8, Some(path(4).as_path())));
+        a.run(Command::Recycled(path(3), Ok(()), secs(t, 7.0)));
+        a.run(Command::Refreshed(folder(0..9, 4, &[])));
+        assert_eq!(names(&a).len(), 9, "restaurada desde la Papelera, vuelve a aparecer");
+    }
+
+    #[test]
+    fn deleting_the_last_photo_goes_back_and_the_only_one_leaves_it_empty() {
+        let (mut a, t) = (app(8, &[]), Instant::now());
+        a.run(Command::Delete(t));
+        assert_eq!(a.current_path(), Some(path(7).as_path()));
+        let mut a = App::new(FIT);
+        a.run(Command::Open(path(0)));
+        a.on_done(done(0));
+        a.run(Command::Listed(path(0), Ok(folder(0..1, 0, &[]))));
+        a.run(Command::Delete(t));
+        assert!(matches!(a.canvas, Canvas::Empty));
+        a.run(Command::Undo);
+        assert_eq!(a.current_path(), Some(path(0).as_path()));
+    }
+
+    #[test]
+    fn only_a_visible_photo_can_be_deleted() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        a.run(Command::Next);
+        assert!(a.run(Command::Delete(t)).is_empty());
+        assert!(App::new(FIT).run(Command::Delete(t)).is_empty());
+        assert_eq!(names(&a).len(), 9);
+    }
+
+    #[test]
+    fn opening_the_deleted_photo_cancels_the_deletion() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        a.run(Command::Delete(t));
+        a.run(Command::Open(path(3)));
+        a.run(Command::Listed(path(3), Ok(folder(0..9, 3, &[]))));
+        assert_eq!((names(&a).len(), a.notice()), (9, None));
+        assert!(a.run(Command::Expire(secs(t, 6.0))).iter().all(|e| !matches!(e, Effect::Recycle(_))));
+    }
+
+    #[test]
+    fn opening_another_photo_keeps_the_pending_one_hidden() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        a.run(Command::Delete(t));
+        a.run(Command::Open(path(5)));
+        a.run(Command::Listed(path(5), Ok(folder(0..9, 5, &[]))));
+        assert_eq!((names(&a).len(), a.current_path()), (8, Some(path(5).as_path())));
+        // En otra carpeta, deshacer no la mezcla con la lista.
+        a.run(Command::Open("D:\\otra\\7.jpg".into()));
+        let other = vec![Entry { path: "D:\\otra\\7.jpg".into(), size: 1, cloud_only: false }];
+        a.run(Command::Listed("D:\\otra\\7.jpg".into(), Ok(Folder::from_entries(other, Path::new("D:\\otra\\7.jpg")))));
+        assert_eq!(a.run(Command::Undo), [Effect::Redraw]);
+        assert_eq!((names(&a).len(), a.notice()), (1, None));
+    }
+
+    #[test]
+    fn recycled_photo_is_forgotten() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        a.run(Command::Favorite);
+        a.run(Command::Delete(t));
+        assert!(a.store.favorite(&path(3)), "deshacer conserva el favorito");
+        a.run(Command::Expire(secs(t, 6.0)));
+        assert_eq!(a.run(Command::Recycled(path(3), Ok(()), secs(t, 7.0))), [Effect::Save]);
+        assert!(!a.store.favorite(&path(3)));
+    }
+
+    #[test]
+    fn notices_wait_for_undo() {
+        let (mut a, t) = (app(3, &[]), Instant::now());
+        a.run(Command::Notify(text::COPIED, t));
+        assert_eq!(a.notice(), Some((text::COPIED, false)));
+        a.run(Command::Delete(t));
+        a.run(Command::Notify(text::NOT_COPIED, secs(t, 1.0)));
+        assert_eq!(a.notice(), Some((text::DELETED, true)));
+        let e = a.run(Command::Expire(secs(t, 6.0)));
+        assert!(e.contains(&Effect::WaitNotice(NOTICE_TIME)));
+        assert_eq!(a.notice(), Some((text::NOT_COPIED, false)));
+    }
+
+    #[test]
+    fn actions_use_the_visible_photo_as_turned() {
+        let mut a = app(3, &[]);
+        a.run(Command::Rotate);
+        assert_eq!(a.run(Command::Do(Action::CopyImage)), [Effect::Do(Action::CopyImage, path(3), 1)]);
+        a.run(Command::Next);
+        assert!(a.run(Command::Do(Action::CopyImage)).is_empty(), "aún no se ve");
     }
 
     #[test]
