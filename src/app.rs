@@ -3,14 +3,21 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::cache::{Cache, Key, wanted};
 use crate::decode::{DecodeError, Detail, Picture};
 use crate::folder::{Folder, same_path};
 use crate::text;
+use crate::view::View;
 use crate::worker::Done;
 
 const CACHE_BYTES: usize = 64 << 20;
+const ZOOM_TIME: Duration = Duration::from_millis(120);
+const BUTTON_FACTOR: f32 = 1.25;
+
+/// Posición en píxeles de la ventana.
+pub type Point = (f32, f32);
 
 pub enum Command {
     Next,
@@ -24,6 +31,18 @@ pub enum Command {
     Refreshed(Folder),
     /// La foto en la nube lleva 500 ms en pantalla.
     CloudReady(PathBuf),
+    Resized(Point),
+    /// Multiplica el zoom sin mover el punto bajo el cursor.
+    ZoomBy(f32, Point),
+    ZoomIn,
+    ZoomOut,
+    ZoomTo(f32),
+    Fit,
+    ToggleZoom(Point),
+    Pan(Point),
+    Fullscreen,
+    /// Sale de pantalla completa o cierra.
+    Escape,
     Close,
 }
 
@@ -34,6 +53,9 @@ pub enum Effect {
     Refresh,
     WaitCloud(PathBuf),
     Redraw,
+    /// Hay que llamar a `tick` en cada fotograma.
+    Animate,
+    SetFullscreen(bool),
     Quit,
 }
 
@@ -44,9 +66,22 @@ pub enum Canvas {
     Message(&'static str),
 }
 
+struct Zooming {
+    from: View,
+    to: f32,
+    cursor: Point,
+    start: Option<Instant>,
+}
+
 pub struct App {
     pub folder: Option<Folder>,
     pub canvas: Canvas,
+    pub view: View,
+    pub fullscreen: bool,
+    win: Point,
+    zooming: Option<Zooming>,
+    /// Clave de la foto que está en el lienzo.
+    shown: Option<Key>,
     fit: Detail,
     cache: Cache,
     /// Archivo abierto a mano mientras llega la lista de su carpeta.
@@ -61,6 +96,11 @@ impl App {
         App {
             folder: None,
             canvas: Canvas::Empty,
+            view: View::fitted((1, 1), (1.0, 1.0)),
+            fullscreen: false,
+            win: (1.0, 1.0),
+            zooming: None,
+            shown: None,
             fit,
             cache: Cache::new(CACHE_BYTES),
             opening: None,
@@ -94,6 +134,8 @@ impl App {
             Command::Open(path) => {
                 self.folder = None;
                 self.canvas = Canvas::Loading;
+                self.shown = None;
+                self.zooming = None;
                 self.accepted = Some(path.clone());
                 self.opening = Some(path.clone());
                 let key = Key { path: path.clone(), detail: self.fit };
@@ -120,8 +162,93 @@ impl App {
                 self.accepted = Some(path);
                 self.request()
             }
-            Command::Close => vec![Effect::Quit],
+            Command::Resized(win) => {
+                self.win = win;
+                if let Some(img) = self.photo_size() {
+                    self.view.resize(img, win);
+                }
+                Vec::new()
+            }
+            Command::ZoomBy(factor, at) => self.zoom_to(self.zoom_target() * factor, at),
+            Command::ZoomIn => self.zoom_to(self.zoom_target() * BUTTON_FACTOR, self.middle()),
+            Command::ZoomOut => self.zoom_to(self.zoom_target() / BUTTON_FACTOR, self.middle()),
+            Command::ZoomTo(zoom) => self.zoom_to(zoom, self.middle()),
+            Command::Fit => self.zoom_to(0.0, self.middle()),
+            Command::ToggleZoom(at) => self.zoom_to(self.view.toggle_target().unwrap_or(0.0), at),
+            Command::Pan(delta) => {
+                let Some(img) = self.photo_size() else { return Vec::new() };
+                let before = self.view.center;
+                self.view.pan(delta, img, self.win);
+                if self.view.center == before { Vec::new() } else { vec![Effect::Redraw] }
+            }
+            Command::Fullscreen => {
+                self.fullscreen = !self.fullscreen;
+                vec![Effect::SetFullscreen(self.fullscreen)]
+            }
+            Command::Escape if self.fullscreen => self.run(Command::Fullscreen),
+            Command::Escape | Command::Close => vec![Effect::Quit],
         }
+    }
+
+    fn middle(&self) -> Point {
+        (self.win.0 / 2.0, self.win.1 / 2.0)
+    }
+
+    pub fn photo_size(&self) -> Option<(u32, u32)> {
+        if let Canvas::Photo(p) = &self.canvas { Some((p.full_w, p.full_h)) } else { None }
+    }
+
+    /// Zoom al que se dirige la animación, o el actual.
+    pub fn zoom_target(&self) -> f32 {
+        self.zooming.as_ref().map_or(self.view.zoom, |z| z.to)
+    }
+
+    fn zoom_to(&mut self, zoom: f32, cursor: Point) -> Vec<Effect> {
+        let Some(img) = self.photo_size() else { return Vec::new() };
+        let to = View::clamp_zoom(zoom, img, self.win);
+        if to == self.zoom_target() {
+            return Vec::new();
+        }
+        self.zooming = Some(Zooming { from: self.view.clone(), to, cursor, start: None });
+        let mut effects = self.request();
+        effects.push(Effect::Animate);
+        effects
+    }
+
+    /// Avanza la animación. Devuelve `true` mientras no termine.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let img = self.photo_size();
+        let (Some(z), Some(img)) = (self.zooming.as_mut(), img) else {
+            self.zooming = None;
+            return false;
+        };
+        let t = now.duration_since(*z.start.get_or_insert(now)).as_secs_f32() / ZOOM_TIME.as_secs_f32();
+        let mut view = z.from.clone();
+        let zoom = if t >= 1.0 { z.to } else { z.from.zoom * (z.to / z.from.zoom).powf(1.0 - (1.0 - t).powi(3)) };
+        view.set_zoom(zoom, z.cursor, img, self.win);
+        self.view = view;
+        if t >= 1.0 {
+            self.zooming = None;
+        }
+        t < 1.0
+    }
+
+    /// Pone una foto en el lienzo. Si es otra versión de la misma, conserva la vista.
+    fn place(&mut self, key: Key, pic: Arc<Picture>) {
+        let same = self.shown.as_ref().is_some_and(|k| k.path == key.path);
+        if !same {
+            self.zooming = None;
+            self.view = View::fitted((pic.full_w, pic.full_h), self.win);
+        }
+        self.shown = Some(key);
+        self.canvas = Canvas::Photo(pic);
+    }
+
+    /// El zoom necesita más píxeles de los cargados, o ya se está mostrando la foto completa.
+    fn needs_full(&self) -> bool {
+        let Canvas::Photo(p) = &self.canvas else { return false };
+        self.shown.as_ref().is_some_and(|k| k.detail == Detail::Full)
+            || (p.w < p.full_w && self.zoom_target().min(1.0) * p.full_w as f32 > p.w as f32 + 1.0)
     }
 
     fn step(&mut self, delta: isize) -> Vec<Effect> {
@@ -147,13 +274,21 @@ impl App {
         self.accepted = None;
         let Some(entry) = self.folder.as_ref().and_then(|f| f.current()) else {
             self.canvas = Canvas::Empty;
+            self.shown = None;
             return vec![Effect::SetWanted(Vec::new()), Effect::Redraw];
         };
         let key = Key { path: entry.path.clone(), detail: self.fit };
         let cloud = entry.cloud_only;
         let mut effects = Vec::new();
+        self.shown = None;
+        self.zooming = None;
         self.canvas = match self.cache.get(&key) {
-            Some(p) => Canvas::Photo(p),
+            Some(p) => {
+                self.place(key, p);
+                effects.extend(self.request());
+                effects.push(Effect::Redraw);
+                return effects;
+            }
             None if cloud => {
                 effects.push(Effect::WaitCloud(key.path));
                 Canvas::Message(text::CLOUD)
@@ -167,8 +302,14 @@ impl App {
 
     fn wanted(&self) -> Vec<Key> {
         match (&self.opening, &self.folder) {
-            (Some(p), _) => vec![Key { path: p.clone(), detail: self.fit }],
-            (None, Some(f)) => wanted(&f.entries, f.index, self.fit, false),
+            (Some(p), _) => {
+                let mut keys = vec![Key { path: p.clone(), detail: self.fit }];
+                if self.needs_full() {
+                    keys.push(Key { path: p.clone(), detail: Detail::Full });
+                }
+                keys
+            }
+            (None, Some(f)) => wanted(&f.entries, f.index, self.fit, self.needs_full()),
             _ => Vec::new(),
         }
     }
@@ -178,6 +319,7 @@ impl App {
         let waiting = self.folder.as_ref().and_then(|f| f.current()).filter(|e| e.cloud_only);
         let waiting = waiting.map(|e| e.path.clone()).filter(|p| self.accepted.as_ref() != Some(p));
         let mut keys = self.wanted();
+        self.cache.trim(&keys);
         keys.retain(|k| Some(&k.path) != waiting.as_ref() && self.cache.get(k).is_none());
         vec![Effect::SetWanted(keys)]
     }
@@ -187,7 +329,7 @@ impl App {
         match done.result {
             Ok(pic) => {
                 let keys = self.wanted();
-                self.cache.insert(done.key, pic.clone(), &keys);
+                self.cache.insert(done.key.clone(), pic.clone(), &keys);
                 if !current {
                     return Vec::new();
                 }
@@ -197,10 +339,15 @@ impl App {
                 {
                     e.cloud_only = false;
                 }
-                self.canvas = Canvas::Photo(pic);
+                let full_shown = self.shown.as_ref().is_some_and(|k| k.detail == Detail::Full);
+                if full_shown && done.key.detail != Detail::Full {
+                    return Vec::new();
+                }
+                self.place(done.key, pic);
                 vec![Effect::Redraw]
             }
-            Err(_) if !current => Vec::new(),
+            // Si la foto ya se ve, un fallo al cargar la versión completa no la quita.
+            Err(_) if !current || self.shown.is_some() => Vec::new(),
             Err(e) => {
                 self.canvas = Canvas::Message(match e {
                     DecodeError::Missing => text::MISSING,
@@ -389,6 +536,172 @@ mod tests {
         a.run(Command::Refreshed(folder(0..0, 0, &[])));
         assert!(matches!(a.canvas, Canvas::Empty));
         assert_eq!(a.run(Command::Next), []);
+    }
+
+    const WIN: Point = (1500.0, 1000.0);
+    const MID: Point = (750.0, 500.0);
+
+    fn photo(full: u32, loaded: u32) -> Arc<Picture> {
+        let (w, h) = (loaded, loaded * 2 / 3);
+        let bgra = vec![0; 4];
+        Arc::new(Picture { w, h, bgra, full_w: full, full_h: full * 2 / 3, color: ColorSource::Srgb, reduced: false })
+    }
+    fn full_key(i: usize) -> Key {
+        Key { path: path(i), detail: Detail::Full }
+    }
+    /// Foto 3 de 6000x4000 cargada a 1500 px, ajustada a la ventana.
+    fn zoomable() -> App {
+        let mut a = App::new(FIT);
+        a.run(Command::Resized(WIN));
+        a.run(Command::Open(path(3)));
+        a.on_done(Done { key: key(3), result: Ok(photo(6000, 1500)) });
+        a.run(Command::Listed(path(3), Ok(folder(0..9, 3, &[]))));
+        a
+    }
+    /// Termina la animación en curso.
+    fn settle(a: &mut App) {
+        let t = Instant::now();
+        assert!(a.tick(t), "debía estar animando");
+        assert!(!a.tick(t + Duration::from_millis(120)));
+    }
+
+    #[test]
+    fn photo_starts_fitted() {
+        let a = zoomable();
+        assert_eq!((a.view.zoom, a.view.fit), (0.25, true));
+    }
+
+    #[test]
+    fn zoom_animates_for_120_ms() {
+        let mut a = zoomable();
+        assert!(a.run(Command::ToggleZoom(MID)).contains(&Effect::Animate));
+        let t = Instant::now();
+        assert!(a.tick(t));
+        assert_eq!(a.view.zoom, 0.25);
+        assert!(a.tick(t + Duration::from_millis(60)));
+        assert!(a.view.zoom > 0.25 && a.view.zoom < 1.0);
+        assert!(!a.tick(t + Duration::from_millis(120)));
+        assert_eq!(a.view.zoom, 1.0);
+        assert!(!a.tick(t + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn quick_wheel_turns_add_up() {
+        let mut a = zoomable();
+        for _ in 0..3 {
+            a.run(Command::ZoomBy(2.0, MID));
+        }
+        settle(&mut a);
+        assert_eq!(a.view.zoom, 2.0);
+    }
+
+    #[test]
+    fn zoom_commands() {
+        let mut a = zoomable();
+        a.run(Command::ZoomTo(2.0));
+        settle(&mut a);
+        assert_eq!(a.view.zoom, 2.0);
+        a.run(Command::ZoomIn);
+        settle(&mut a);
+        assert_eq!(a.view.zoom, 2.5);
+        a.run(Command::ZoomOut);
+        settle(&mut a);
+        assert!((a.view.zoom - 2.0).abs() < 1e-5);
+        a.run(Command::Fit);
+        settle(&mut a);
+        assert!(a.view.fit);
+        assert_eq!(a.run(Command::Fit), []);
+    }
+
+    #[test]
+    fn zooming_past_loaded_pixels_requests_full_size() {
+        let mut a = zoomable();
+        let e = a.run(Command::ZoomTo(1.0));
+        assert_eq!(wants(&e)[0], full_key(3));
+        settle(&mut a);
+        let view = a.view.clone();
+        a.on_done(Done { key: full_key(3), result: Ok(photo(6000, 6000)) });
+        assert_eq!(shown(&a), Some(6000));
+        assert_eq!(a.view, view, "la vista no salta al llegar la foto completa");
+        // Una versión pequeña que llega tarde no sustituye a la completa.
+        a.on_done(Done { key: key(3), result: Ok(photo(6000, 1500)) });
+        assert_eq!(shown(&a), Some(6000));
+    }
+
+    #[test]
+    fn full_size_error_keeps_the_photo() {
+        let mut a = zoomable();
+        a.run(Command::ZoomTo(1.0));
+        a.on_done(Done { key: full_key(3), result: Err(DecodeError::Corrupt) });
+        assert_eq!(shown(&a), Some(1500));
+    }
+
+    #[test]
+    fn photo_already_complete_does_not_request_full_size() {
+        let mut a = App::new(FIT);
+        a.run(Command::Resized(WIN));
+        a.run(Command::Open(path(3)));
+        a.on_done(Done { key: key(3), result: Ok(photo(900, 900)) });
+        assert!(!wants(&a.run(Command::ZoomTo(4.0))).contains(&full_key(3)));
+    }
+
+    #[test]
+    fn next_photo_resets_to_fit_and_frees_full_size() {
+        let mut a = zoomable();
+        a.run(Command::ZoomTo(1.0));
+        settle(&mut a);
+        a.on_done(Done { key: full_key(3), result: Ok(photo(6000, 6000)) });
+        a.on_done(Done { key: key(4), result: Ok(photo(3000, 1500)) });
+        a.run(Command::Next);
+        assert_eq!((a.view.zoom, a.view.fit), (0.5, true));
+        assert!(a.cache.get(&full_key(3)).is_none());
+        a.run(Command::Prev);
+        assert_eq!((shown(&a), a.view.zoom), (Some(1500), 0.25));
+    }
+
+    #[test]
+    fn navigating_stops_the_zoom_animation() {
+        let mut a = zoomable();
+        a.on_done(Done { key: key(4), result: Ok(photo(3000, 1500)) });
+        a.run(Command::ZoomTo(1.0));
+        a.run(Command::Next);
+        assert!(!a.tick(Instant::now()));
+        assert_eq!(a.view.zoom, 0.5);
+    }
+
+    #[test]
+    fn zoom_without_photo_does_nothing() {
+        let mut a = App::new(FIT);
+        for c in [Command::ZoomIn, Command::ZoomTo(1.0), Command::ToggleZoom(MID), Command::Pan(MID), Command::Fit] {
+            assert_eq!(a.run(c), []);
+        }
+    }
+
+    #[test]
+    fn pan_moves_only_when_zoomed() {
+        let mut a = zoomable();
+        assert_eq!(a.run(Command::Pan((10.0, 0.0))), []);
+        a.run(Command::ZoomTo(1.0));
+        settle(&mut a);
+        let x = a.view.center.0;
+        assert_eq!(a.run(Command::Pan((10.0, 0.0))), [Effect::Redraw]);
+        assert_eq!(a.view.center.0, x - 10.0);
+    }
+
+    #[test]
+    fn resize_refits() {
+        let mut a = zoomable();
+        a.run(Command::Resized((3000.0, 2000.0)));
+        assert_eq!(a.view.zoom, 0.5);
+    }
+
+    #[test]
+    fn escape_leaves_fullscreen_before_closing() {
+        let mut a = zoomable();
+        assert_eq!(a.run(Command::Fullscreen), [Effect::SetFullscreen(true)]);
+        assert!(a.fullscreen);
+        assert_eq!(a.run(Command::Escape), [Effect::SetFullscreen(false)]);
+        assert_eq!(a.run(Command::Escape), [Effect::Quit]);
     }
 
     #[test]

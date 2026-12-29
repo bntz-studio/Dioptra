@@ -17,12 +17,15 @@ use windows::core::{Interface, Result, w};
 use crate::app::Canvas;
 use crate::decode::Picture;
 use crate::text;
+use crate::view::View;
 
 const fn gray(v: u8) -> D2D1_COLOR_F {
     let c = v as f32 / 255.0;
     D2D1_COLOR_F { r: c, g: c, b: c, a: 1.0 }
 }
 const BACKGROUND: D2D1_COLOR_F = gray(0x12);
+/// A partir de este zoom no se suavizan los píxeles.
+const PIXELATED: f32 = 4.0;
 const SECONDARY: D2D1_COLOR_F = gray(0x9E);
 
 pub struct Renderer {
@@ -122,7 +125,7 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&mut self, canvas: &Canvas) -> Result<()> {
+    pub fn draw(&mut self, canvas: &Canvas, view: &View) -> Result<()> {
         if !self.prepare()? {
             return Ok(());
         }
@@ -144,7 +147,7 @@ impl Renderer {
             self.context.Clear(Some(&BACKGROUND));
             let drawn = match canvas {
                 Canvas::Photo(_) => {
-                    self.draw_photo();
+                    self.draw_photo(view);
                     Ok(())
                 }
                 Canvas::Message(m) => self.draw_text(m),
@@ -157,17 +160,20 @@ impl Renderer {
         }
     }
 
-    unsafe fn draw_photo(&self) {
+    unsafe fn draw_photo(&self, view: &View) {
         let Some((p, bitmap)) = &self.photo else { return };
-        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        let (iw, ih) = (p.full_w as f32, p.full_h as f32);
-        let scale = (w / iw).min(h / ih).min(1.0);
-        let (dw, dh) = ((iw * scale).round(), (ih * scale).round());
-        let (x, y) = (((w - dw) / 2.0).floor(), ((h - dh) / 2.0).floor());
-        let to = D2D_RECT_F { left: x, top: y, right: x + dw, bottom: y + dh };
-        unsafe {
-            self.context.DrawBitmap(bitmap, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None)
+        let (x, y, w, h) = view.rect((p.full_w, p.full_h), (self.size.0 as f32, self.size.1 as f32));
+        let to = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        // Al reducir se promedian píxeles; muy ampliada se ven los píxeles reales.
+        let scale = w / p.w as f32;
+        let mode = if scale < 1.0 {
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+        } else if view.zoom >= PIXELATED {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_INTERPOLATION_MODE_LINEAR
         };
+        unsafe { self.context.DrawBitmap(bitmap, Some(&to), 1.0, mode, None, None) };
     }
 
     unsafe fn draw_text(&mut self, message: &str) -> Result<()> {

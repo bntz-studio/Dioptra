@@ -24,7 +24,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result, w};
 
-use crate::app::{App, Canvas, Command, Effect};
+use crate::app::{App, Canvas, Command, Effect, Point};
 use crate::decode::Detail;
 use crate::folder::Folder;
 use crate::render::{Renderer, is_lost};
@@ -38,6 +38,10 @@ const TIMER_BENCH: usize = 2;
 const CLOUD_WAIT_MS: u32 = 500;
 const TITLEBAR: i32 = 32;
 const BENCH_STEPS: usize = 10;
+const MIN_SIZE: (i32, i32) = (480, 360);
+const WHEEL_FACTOR: f32 = 1.2;
+/// Bit de WM_KEYDOWN: la tecla ya estaba pulsada.
+const KEY_REPEAT: isize = 1 << 30;
 
 enum Event {
     Done(Done),
@@ -77,6 +81,10 @@ struct Viewer {
     inbox: Receiver<Event>,
     renderer: Option<Renderer>,
     waiting: Option<PathBuf>,
+    /// Última posición del ratón mientras se arrastra la foto.
+    drag: Option<Point>,
+    /// Dónde volver al salir de pantalla completa.
+    placement: Option<WINDOWPLACEMENT>,
     bench: Option<Bench>,
 }
 
@@ -119,6 +127,8 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
                 // SAFETY: temporizador de una ventana propia.
                 unsafe { SetTimer(Some(hwnd), TIMER_CLOUD, CLOUD_WAIT_MS, None) };
             }
+            Effect::Animate => invalidate(hwnd),
+            Effect::SetFullscreen(on) => set_fullscreen(hwnd, on),
             Effect::Redraw => {
                 paint(hwnd);
                 let name = with(hwnd, |v| v.app.current_path().and_then(Path::file_name).map(|n| n.to_owned()));
@@ -135,14 +145,52 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
     }
 }
 
+fn invalidate(hwnd: HWND) {
+    // SAFETY: ventana propia. WM_PAINT llega cuando no quedan más mensajes.
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+fn client_size(hwnd: HWND) -> Point {
+    let mut r = RECT::default();
+    // SAFETY: `r` es una salida local.
+    let _ = unsafe { GetClientRect(hwnd, &mut r) };
+    (r.right as f32, r.bottom as f32)
+}
+
+fn set_fullscreen(hwnd: HWND, on: bool) {
+    let flags = SWP_NOZORDER | SWP_FRAMECHANGED;
+    // SAFETY: ventana propia y sin préstamos activos: estas llamadas envían mensajes.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if on {
+            let mut old = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetWindowPlacement(hwnd, &mut old).is_err() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            with(hwnd, |v| v.placement = Some(old));
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
+            let m = info.rcMonitor;
+            let _ = SetWindowPos(hwnd, None, m.left, m.top, m.right - m.left, m.bottom - m.top, flags);
+        } else if let Some(Some(old)) = with(hwnd, |v| v.placement.take()) {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW.0 as isize);
+            let _ = SetWindowPlacement(hwnd, &old);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE);
+        }
+    }
+    invalidate(hwnd);
+}
+
 fn paint(hwnd: HWND) {
+    let animating = with(hwnd, |v| v.app.tick(Instant::now()));
     with(hwnd, |v| {
         for _ in 0..2 {
             if v.renderer.is_none() {
                 v.renderer = Renderer::new(hwnd).ok();
             }
             let Some(r) = v.renderer.as_mut() else { return };
-            match r.draw(&v.app.canvas) {
+            match r.draw(&v.app.canvas, &v.app.view) {
                 Err(e) if is_lost(&e) => v.renderer = None,
                 _ => break,
             }
@@ -157,6 +205,10 @@ fn paint(hwnd: HWND) {
             unsafe { SetTimer(Some(hwnd), TIMER_BENCH, 10, None) };
         }
     });
+    // `Present` espera a la pantalla, así que esto avanza un fotograma cada vez.
+    if animating == Some(true) {
+        invalidate(hwnd);
+    }
 }
 
 fn process_age_ms() -> f64 {
@@ -255,8 +307,16 @@ fn scaled(hwnd: HWND, v: i32) -> i32 {
     v * unsafe { GetDpiForWindow(hwnd) } as i32 / 96
 }
 
+/// Coordenadas empaquetadas en un mensaje de ratón.
+fn mouse(l: LPARAM) -> (i32, i32) {
+    (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
+}
+
 fn hit_test(hwnd: HWND, l: LPARAM) -> u32 {
-    let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
+    if with(hwnd, |v| v.app.fullscreen) == Some(true) {
+        return HTCLIENT;
+    }
+    let (x, y) = mouse(l);
     let mut r = RECT::default();
     // SAFETY: `r` es una salida local.
     unsafe {
@@ -311,7 +371,50 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_SIZE => {
+                if wp.0 as u32 != SIZE_MINIMIZED {
+                    send(hwnd, Command::Resized(client_size(hwnd)));
+                }
                 paint(hwnd);
+                return LRESULT(0);
+            }
+            WM_GETMINMAXINFO => {
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize =
+                    POINT { x: scaled(hwnd, MIN_SIZE.0), y: scaled(hwnd, MIN_SIZE.1) };
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let (x, y) = mouse(lp);
+                let mut p = POINT { x, y };
+                let _ = ScreenToClient(hwnd, &mut p);
+                let turns = (wp.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+                send(hwnd, Command::ZoomBy(WHEEL_FACTOR.powf(turns), (p.x as f32, p.y as f32)));
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = mouse(lp);
+                with(hwnd, |v| v.drag = Some((x as f32, y as f32)));
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = mouse(lp);
+                let to = (x as f32, y as f32);
+                if let Some(Some(from)) = with(hwnd, |v| v.drag.as_mut().map(|d| std::mem::replace(d, to))) {
+                    send(hwnd, Command::Pan((to.0 - from.0, to.1 - from.1)));
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                with(hwnd, |v| v.drag = None);
+                return LRESULT(0);
+            }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = mouse(lp);
+                send(hwnd, Command::ToggleZoom((x as f32, y as f32)));
                 return LRESULT(0);
             }
             WM_ACTIVATE if wp.0 & 0xFFFF != 0 => send(hwnd, Command::Recheck),
@@ -337,7 +440,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 match VIRTUAL_KEY(wp.0 as u16) {
                     VK_RIGHT => send(hwnd, Command::Next),
                     VK_LEFT => send(hwnd, Command::Prev),
-                    VK_ESCAPE => send(hwnd, Command::Close),
+                    VK_ESCAPE => send(hwnd, Command::Escape),
+                    VK_F | VK_F11 if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Fullscreen),
                     VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
                     _ => {}
                 }
@@ -409,6 +513,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -434,7 +539,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         )?;
         let bench = bench.then(Bench::default);
         let mail_hwnd = mail.hwnd.clone();
-        let viewer = Box::new(RefCell::new(Viewer { app, pool, mail, inbox, renderer: None, waiting: None, bench }));
+        let viewer = Box::new(RefCell::new(Viewer { app, pool, mail, inbox, renderer: None, waiting: None, drag: None, placement: None, bench }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *viewer as isize);
         mail_hwnd.store(hwnd.0 as isize, Ordering::Release);
 
@@ -458,6 +563,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         );
         DragAcceptFiles(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        send(hwnd, Command::Resized(client_size(hwnd)));
         perform(hwnd, start);
         // Recoge lo que terminó antes de existir la ventana.
         drain(hwnd);

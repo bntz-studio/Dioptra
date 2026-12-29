@@ -7,3 +7,4 @@ pub mod app;
 pub mod text;
 pub mod render;
 pub mod window;
+pub mod view;
