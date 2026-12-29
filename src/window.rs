@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -27,16 +27,18 @@ use windows::core::{HSTRING, Result, w};
 use crate::app::{App, Canvas, Command, Effect, Point};
 use crate::decode::Detail;
 use crate::folder::Folder;
+use crate::overlay::Overlay;
 use crate::render::{Renderer, is_lost};
 use crate::text;
+use crate::ui::{self, Control, Hit, Layout, Press, Ui, ZOOM_LEVELS};
 use crate::worker::{Done, Pool};
 
 const WM_EVENTS: u32 = WM_APP + 1;
 const WM_OPEN_DIALOG: u32 = WM_APP + 2;
 const TIMER_CLOUD: usize = 1;
 const TIMER_BENCH: usize = 2;
+const TIMER_UI: usize = 3;
 const CLOUD_WAIT_MS: u32 = 500;
-const TITLEBAR: i32 = 32;
 const BENCH_STEPS: usize = 10;
 const MIN_SIZE: (i32, i32) = (480, 360);
 const WHEEL_FACTOR: f32 = 1.2;
@@ -81,11 +83,71 @@ struct Viewer {
     inbox: Receiver<Event>,
     renderer: Option<Renderer>,
     waiting: Option<PathBuf>,
+    ui: Ui,
+    /// Hay un temporizador en marcha para ocultar los controles.
+    ui_timer: bool,
+    /// Windows avisará cuando el ratón salga de la ventana.
+    tracking: bool,
+    /// El primer fotograma de una foto va sin controles para no retrasarla.
+    started: bool,
     /// Última posición del ratón mientras se arrastra la foto.
     drag: Option<Point>,
     /// Dónde volver al salir de pantalla completa.
     placement: Option<WINDOWPLACEMENT>,
     bench: Option<Bench>,
+}
+
+impl Viewer {
+    /// Controles que tienen sentido ahora mismo.
+    fn layout(&self, win: Point, scale: f32) -> Layout {
+        let mut l = ui::layout(win, scale);
+        let photo = matches!(self.app.canvas, Canvas::Photo(_));
+        let (first, last) = self.app.folder.as_ref().map_or((true, true), |f| (f.index == 0, self.app.at_end()));
+        l.items.retain(|(c, _)| match c {
+            Control::Prev => !first,
+            Control::Next => !last,
+            Control::Minimize | Control::Maximize => !self.app.fullscreen,
+            Control::CloseWindow => true,
+            _ => photo,
+        });
+        if !photo {
+            l.dock = Default::default();
+            l.separators.clear();
+        } else if self.ui.menu_open {
+            l.add_menu(ZOOM_LEVELS.len(), scale);
+        }
+        l
+    }
+
+    fn overlay(&self, win: Point, scale: f32, maximized: bool, opacity: f32) -> Overlay {
+        let app = &self.app;
+        let entry = app.folder.as_ref().and_then(Folder::current);
+        let name = app.current_path().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+        let name = name.unwrap_or_default();
+        let length = name.chars().count();
+        let title = match (app.photo_size(), entry) {
+            (Some((w, h)), Some(e)) => ui::title(&name, w, h, e.size),
+            _ => name,
+        };
+        let zoom = app.zoom_target();
+        let level = if app.view.fit { Some(0) } else { ZOOM_LEVELS.iter().position(|l| l.1 == Some(zoom)) };
+        Overlay {
+            layout: self.layout(win, scale),
+            opacity,
+            scale,
+            hover: self.ui.hover,
+            title: (title, length),
+            counter: app
+                .folder
+                .as_ref()
+                .filter(|f| !f.entries.is_empty())
+                .map_or(String::new(), |f| format!("{} / {}", f.index + 1, f.entries.len())),
+            zoom: format!("{:.0} %", app.view.zoom * 100.0),
+            level,
+            maximized,
+            fullscreen: app.fullscreen,
+        }
+    }
 }
 
 /// Accede al estado. Devuelve `None` en llamadas anidadas de Windows.
@@ -182,15 +244,143 @@ fn set_fullscreen(hwnd: HWND, on: bool) {
     invalidate(hwnd);
 }
 
+fn scale(hwnd: HWND) -> f32 {
+    // SAFETY: consulta sin efectos.
+    unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
+}
+
+/// Programa la ocultación de los controles.
+fn arm_ui_timer(hwnd: HWND) {
+    let wait = with(hwnd, |v| {
+        let wait = v.ui.fader.until_fade(Instant::now());
+        (!std::mem::replace(&mut v.ui_timer, true)).then_some(wait)
+    });
+    if let Some(Some(wait)) = wait {
+        // SAFETY: temporizador de una ventana propia.
+        unsafe { SetTimer(Some(hwnd), TIMER_UI, wait.as_millis() as u32 + 10, None) };
+    }
+}
+
+fn ui_timer(hwnd: HWND) {
+    // SAFETY: temporizador de una ventana propia.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_UI) };
+    let state = with(hwnd, |v| {
+        v.ui_timer = false;
+        (v.ui.held(), v.ui.opacity(Instant::now()))
+    });
+    match state {
+        // Al dejar de señalar un control, el movimiento del ratón vuelve a programarlo.
+        Some((true, _)) | None => {}
+        Some((_, opacity)) if opacity < 1.0 => invalidate(hwnd),
+        _ => arm_ui_timer(hwnd),
+    }
+}
+
+/// Ratón en movimiento, en coordenadas de la ventana.
+fn pointer(hwnd: HWND, p: Point, frame: bool) {
+    let (win, s) = (client_size(hwnd), scale(hwnd));
+    let state = with(hwnd, |v| {
+        let l = v.layout(win, s);
+        (v.ui.moved(Instant::now(), p, &l), std::mem::replace(&mut v.tracking, true))
+    });
+    let Some((changed, tracking)) = state else { return };
+    if !tracking {
+        let mut t = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: if frame { TME_LEAVE | TME_NONCLIENT } else { TME_LEAVE },
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        // SAFETY: `t` vive durante la llamada.
+        let _ = unsafe { TrackMouseEvent(&mut t) };
+    }
+    arm_ui_timer(hwnd);
+    if changed {
+        invalidate(hwnd);
+    }
+}
+
+fn press(hwnd: HWND, p: Point) -> Press {
+    let (win, s) = (client_size(hwnd), scale(hwnd));
+    let press = with(hwnd, |v| {
+        let l = v.layout(win, s);
+        v.ui.press(Instant::now(), p, &l)
+    });
+    arm_ui_timer(hwnd);
+    invalidate(hwnd);
+    press.unwrap_or(Press::Used)
+}
+
+fn release(hwnd: HWND, p: Point) {
+    let (win, s) = (client_size(hwnd), scale(hwnd));
+    let hit = with(hwnd, |v| {
+        let l = v.layout(win, s);
+        v.ui.release(p, &l)
+    });
+    let command = match hit.flatten() {
+        None => return,
+        Some(Hit::MenuItem(i)) => {
+            with(hwnd, |v| {
+                v.ui.menu_open = false;
+                v.ui.hover = None;
+            });
+            invalidate(hwnd);
+            ui::zoom_command(i)
+        }
+        Some(Hit::Control(c)) => match c {
+            Control::ZoomMenu => {
+                with(hwnd, |v| v.ui.menu_open = !v.ui.menu_open);
+                invalidate(hwnd);
+                return;
+            }
+            Control::Minimize | Control::Maximize => {
+                // SAFETY: ventana propia y sin préstamos activos.
+                unsafe {
+                    let how = match c {
+                        Control::Minimize => SW_MINIMIZE,
+                        _ if IsZoomed(hwnd).as_bool() => SW_RESTORE,
+                        _ => SW_MAXIMIZE,
+                    };
+                    let _ = ShowWindow(hwnd, how);
+                }
+                return;
+            }
+            Control::CloseWindow => Command::Close,
+            Control::Prev => Command::Prev,
+            Control::Next => Command::Next,
+            Control::ZoomOut => Command::ZoomOut,
+            Control::ZoomIn => Command::ZoomIn,
+            Control::Fullscreen => Command::Fullscreen,
+        },
+    };
+    send(hwnd, command);
+}
+
 fn paint(hwnd: HWND) {
-    let animating = with(hwnd, |v| v.app.tick(Instant::now()));
+    let now = Instant::now();
+    let (win, s) = (client_size(hwnd), scale(hwnd));
+    // SAFETY: consulta sin efectos.
+    let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+    let mut animating = with(hwnd, |v| v.app.tick(now)) == Some(true);
     with(hwnd, |v| {
+        let opacity = v.ui.opacity(now);
+        let first = !v.started && matches!(v.app.canvas, Canvas::Loading | Canvas::Photo(_));
+        let overlay = (opacity > 0.0 && !first).then(|| v.overlay(win, s, maximized, opacity));
+        animating |= opacity > 0.0 && opacity < 1.0;
+        if matches!(v.app.canvas, Canvas::Photo(_) | Canvas::Message(_)) && !v.started {
+            v.started = true;
+            animating = true;
+        }
+        if opacity == 0.0 && v.app.fullscreen {
+            // SAFETY: oculta el cursor de este hilo.
+            unsafe { SetCursor(None) };
+        }
         for _ in 0..2 {
             if v.renderer.is_none() {
                 v.renderer = Renderer::new(hwnd).ok();
             }
             let Some(r) = v.renderer.as_mut() else { return };
-            match r.draw(&v.app.canvas, &v.app.view) {
+            match r.draw(&v.app.canvas, &v.app.view, overlay.as_ref()) {
                 Err(e) if is_lost(&e) => v.renderer = None,
                 _ => break,
             }
@@ -206,7 +396,7 @@ fn paint(hwnd: HWND) {
         }
     });
     // `Present` espera a la pantalla, así que esto avanza un fotograma cada vez.
-    if animating == Some(true) {
+    if animating {
         invalidate(hwnd);
     }
 }
@@ -312,6 +502,15 @@ fn mouse(l: LPARAM) -> (i32, i32) {
     (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
 }
 
+/// Pasa un punto de la pantalla a la ventana.
+fn to_client(hwnd: HWND, l: LPARAM) -> Point {
+    let (x, y) = mouse(l);
+    let mut p = POINT { x, y };
+    // SAFETY: `p` es una variable local.
+    let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+    (p.x as f32, p.y as f32)
+}
+
 fn hit_test(hwnd: HWND, l: LPARAM) -> u32 {
     if with(hwnd, |v| v.app.fullscreen) == Some(true) {
         return HTCLIENT;
@@ -338,7 +537,20 @@ fn hit_test(hwnd: HWND, l: LPARAM) -> u32 {
             }
         }
     }
-    if y < r.top + scaled(hwnd, TITLEBAR) { HTCAPTION } else { HTCLIENT }
+    let p = ((x - r.left) as f32, (y - r.top) as f32);
+    let (win, s) = (client_size(hwnd), scale(hwnd));
+    with(hwnd, |v| {
+        let l = v.layout(win, s);
+        let visible = v.ui.visible(Instant::now());
+        match l.hit(p) {
+            // Así Windows 11 muestra su menú de distribución de ventanas.
+            Some(Hit::Control(Control::Maximize)) if visible => HTMAXBUTTON,
+            Some(_) if visible => HTCLIENT,
+            _ if l.titlebar.contains(p) => HTCAPTION,
+            _ => HTCLIENT,
+        }
+    })
+    .unwrap_or(HTCLIENT)
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -383,16 +595,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
-                let (x, y) = mouse(lp);
-                let mut p = POINT { x, y };
-                let _ = ScreenToClient(hwnd, &mut p);
                 let turns = (wp.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
-                send(hwnd, Command::ZoomBy(WHEEL_FACTOR.powf(turns), (p.x as f32, p.y as f32)));
+                send(hwnd, Command::ZoomBy(WHEEL_FACTOR.powf(turns), to_client(hwnd, lp)));
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = mouse(lp);
-                with(hwnd, |v| v.drag = Some((x as f32, y as f32)));
+                let p = (x as f32, y as f32);
+                if press(hwnd, p) == Press::Photo {
+                    with(hwnd, |v| v.drag = Some(p));
+                }
                 SetCapture(hwnd);
                 return LRESULT(0);
             }
@@ -402,10 +614,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if let Some(Some(from)) = with(hwnd, |v| v.drag.as_mut().map(|d| std::mem::replace(d, to))) {
                     send(hwnd, Command::Pan((to.0 - from.0, to.1 - from.1)));
                 }
+                pointer(hwnd, to, false);
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                let (x, y) = mouse(lp);
                 let _ = ReleaseCapture();
+                release(hwnd, (x as f32, y as f32));
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED => {
@@ -414,8 +629,46 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = mouse(lp);
-                send(hwnd, Command::ToggleZoom((x as f32, y as f32)));
+                let p = (x as f32, y as f32);
+                // Dos clics seguidos en un botón cuentan como dos pulsaciones.
+                if press(hwnd, p) == Press::Photo {
+                    send(hwnd, Command::ToggleZoom(p));
+                } else {
+                    SetCapture(hwnd);
+                }
                 return LRESULT(0);
+            }
+            WM_NCMOUSEMOVE => {
+                pointer(hwnd, to_client(hwnd, lp), true);
+                if wp.0 as u32 == HTMAXBUTTON {
+                    return LRESULT(0);
+                }
+            }
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
+                if with(hwnd, |v| {
+                    v.tracking = false;
+                    v.ui.left(Instant::now())
+                }) == Some(true)
+                {
+                    invalidate(hwnd);
+                }
+                arm_ui_timer(hwnd);
+                return LRESULT(0);
+            }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => {
+                press(hwnd, to_client(hwnd, lp));
+                return LRESULT(0);
+            }
+            WM_NCLBUTTONUP if wp.0 as u32 == HTMAXBUTTON => {
+                release(hwnd, to_client(hwnd, lp));
+                return LRESULT(0);
+            }
+            WM_SETCURSOR if lp.0 as u32 & 0xFFFF == HTCLIENT => {
+                let hidden = with(hwnd, |v| v.app.fullscreen && !v.ui.visible(Instant::now()));
+                if hidden == Some(true) {
+                    SetCursor(None);
+                    return LRESULT(1);
+                }
             }
             WM_ACTIVATE if wp.0 & 0xFFFF != 0 => send(hwnd, Command::Recheck),
             WM_EVENTS => {
@@ -430,6 +683,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             send(hwnd, Command::CloudReady(p));
                         }
                     }
+                    TIMER_UI => ui_timer(hwnd),
                     TIMER_BENCH => bench_tick(hwnd),
                     _ => {}
                 }
@@ -440,7 +694,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 match VIRTUAL_KEY(wp.0 as u16) {
                     VK_RIGHT => send(hwnd, Command::Next),
                     VK_LEFT => send(hwnd, Command::Prev),
-                    VK_ESCAPE => send(hwnd, Command::Escape),
+                    VK_ESCAPE => {
+                        if with(hwnd, |v| std::mem::take(&mut v.ui.menu_open)) == Some(true) {
+                            invalidate(hwnd);
+                        } else {
+                            send(hwnd, Command::Escape);
+                        }
+                    }
                     VK_F | VK_F11 if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Fullscreen),
                     VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
                     _ => {}
@@ -539,7 +799,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         )?;
         let bench = bench.then(Bench::default);
         let mail_hwnd = mail.hwnd.clone();
-        let viewer = Box::new(RefCell::new(Viewer { app, pool, mail, inbox, renderer: None, waiting: None, drag: None, placement: None, bench }));
+        let viewer = Box::new(RefCell::new(Viewer { app, pool, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *viewer as isize);
         mail_hwnd.store(hwnd.0 as isize, Ordering::Release);
 
@@ -565,6 +825,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         send(hwnd, Command::Resized(client_size(hwnd)));
         perform(hwnd, start);
+        arm_ui_timer(hwnd);
         // Recoge lo que terminó antes de existir la ventana.
         drain(hwnd);
 

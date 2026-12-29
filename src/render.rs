@@ -12,10 +12,11 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows::core::{Interface, Result, w};
+use windows::core::{Interface, Result};
 
 use crate::app::Canvas;
 use crate::decode::Picture;
+use crate::overlay::{self, Fonts, Overlay, SECONDARY};
 use crate::text;
 use crate::view::View;
 
@@ -23,19 +24,24 @@ const fn gray(v: u8) -> D2D1_COLOR_F {
     let c = v as f32 / 255.0;
     D2D1_COLOR_F { r: c, g: c, b: c, a: 1.0 }
 }
+/// Foto a tamaño completo: más de 32 MB.
+const LARGE: usize = 32 << 20;
 const BACKGROUND: D2D1_COLOR_F = gray(0x12);
 /// A partir de este zoom no se suavizan los píxeles.
 const PIXELATED: f32 = 4.0;
-const SECONDARY: D2D1_COLOR_F = gray(0x9E);
 
 pub struct Renderer {
     hwnd: HWND,
+    dxgi: IDXGIDevice3,
+    gpu: ID3D11DeviceContext,
+    d2d: ID2D1Device,
     context: ID2D1DeviceContext,
     swap: IDXGISwapChain1,
     size: (u32, u32),
     /// Foto ya copiada a la gráfica. Solo se guarda la visible.
     photo: Option<(Arc<Picture>, ID2D1Bitmap1)>,
-    font: Option<(u32, IDWriteTextFormat)>,
+    /// Fuentes para una resolución concreta. Se crean al primer uso.
+    fonts: Option<(u32, Fonts)>,
 }
 
 fn device() -> Result<ID3D11Device> {
@@ -79,7 +85,9 @@ impl Renderer {
     pub fn new(hwnd: HWND) -> Result<Renderer> {
         // SAFETY: `hwnd` pertenece a este hilo y vive más que el `Renderer`.
         unsafe {
-            let dxgi: IDXGIDevice1 = device()?.cast()?;
+            let device = device()?;
+            let gpu = device.GetImmediateContext()?;
+            let dxgi: IDXGIDevice3 = device.cast()?;
             dxgi.SetMaximumFrameLatency(1)?;
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -95,9 +103,10 @@ impl Renderer {
             let swap = factory.CreateSwapChainForHwnd(&dxgi, hwnd, &desc, None, None)?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let context = d2d.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let d2d = d2d.CreateDevice(&dxgi)?;
+            let context = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
-            Ok(Renderer { hwnd, context, swap, size: (0, 0), photo: None, font: None })
+            Ok(Renderer { hwnd, dxgi, gpu, d2d, context, swap, size: (0, 0), photo: None, fonts: None })
         }
     }
 
@@ -125,10 +134,21 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&mut self, canvas: &Canvas, view: &View) -> Result<()> {
+    /// Pide al controlador que devuelva la memoria de una foto grande ya soltada.
+    fn trim(&self) {
+        // SAFETY: objetos propios, fuera de BeginDraw/EndDraw.
+        unsafe {
+            self.d2d.ClearResources(0);
+            self.gpu.Flush();
+            self.dxgi.Trim();
+        }
+    }
+
+    pub fn draw(&mut self, canvas: &Canvas, view: &View, overlay: Option<&Overlay>) -> Result<()> {
         if !self.prepare()? {
             return Ok(());
         }
+        let before = self.photo.as_ref().map_or(0, |(p, _)| p.bgra.len());
         match canvas {
             Canvas::Photo(p) if self.photo.as_ref().is_none_or(|(old, _)| !Arc::ptr_eq(old, p)) => {
                 let props = bitmap_props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
@@ -154,10 +174,21 @@ impl Renderer {
                 Canvas::Empty => self.draw_text(text::EMPTY),
                 Canvas::Loading => Ok(()),
             };
+            let drawn = drawn.and_then(|()| match overlay {
+                Some(o) => {
+                    self.load_fonts()?;
+                    self.fonts.as_ref().map_or(Ok(()), |(_, f)| overlay::draw(&self.context, o, f))
+                }
+                None => Ok(()),
+            });
             self.context.EndDraw(None, None)?;
             drawn?;
-            self.swap.Present(1, DXGI_PRESENT(0)).ok()
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
         }
+        if before > LARGE && self.photo.as_ref().is_none_or(|(p, _)| p.bgra.len() < before) {
+            self.trim();
+        }
+        Ok(())
     }
 
     unsafe fn draw_photo(&self, view: &View) {
@@ -176,38 +207,31 @@ impl Renderer {
         unsafe { self.context.DrawBitmap(bitmap, Some(&to), 1.0, mode, None, None) };
     }
 
+    fn load_fonts(&mut self) -> Result<()> {
+        // SAFETY: consulta de una ventana propia.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        if self.fonts.as_ref().is_none_or(|(d, _)| *d != dpi) {
+            self.fonts = Some((dpi, Fonts::new(dpi as f32 / 96.0)?));
+        }
+        Ok(())
+    }
+
     unsafe fn draw_text(&mut self, message: &str) -> Result<()> {
+        self.load_fonts()?;
+        let Some((_, fonts)) = &self.fonts else { return Ok(()) };
+        let area = D2D_RECT_F { left: 0.0, top: 0.0, right: self.size.0 as f32, bottom: self.size.1 as f32 };
+        let text: Vec<u16> = message.encode_utf16().collect();
         unsafe {
-            let dpi = GetDpiForWindow(self.hwnd);
-            if self.font.as_ref().is_none_or(|(d, _)| *d != dpi) {
-                // Se crea al primer uso para no retrasar la apertura de una foto.
-                let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-                let format = factory.CreateTextFormat(
-                    w!("Segoe UI Variable Text"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    14.0 * dpi as f32 / 96.0,
-                    w!("es"),
-                )?;
-                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                self.font = Some((dpi, format));
-            }
-            let Some((_, format)) = &self.font else { return Ok(()) };
             let brush = self.context.CreateSolidColorBrush(&SECONDARY, None)?;
-            let area = D2D_RECT_F { left: 0.0, top: 0.0, right: self.size.0 as f32, bottom: self.size.1 as f32 };
-            let text: Vec<u16> = message.encode_utf16().collect();
             self.context.DrawText(
                 &text,
-                format,
+                &fonts.message,
                 &area,
                 &brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
-            Ok(())
         }
+        Ok(())
     }
 }
