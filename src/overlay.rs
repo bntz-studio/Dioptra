@@ -33,6 +33,8 @@ pub struct Overlay {
     pub maximized: bool,
     pub fullscreen: bool,
     pub favorite: bool,
+    /// Solo se ven favoritas.
+    pub filtered: bool,
     /// Etiquetas y valores del panel de información.
     pub rows: Vec<(&'static str, String)>,
     pub histogram: Option<Histogram>,
@@ -529,6 +531,7 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
         }
         if let (Some((_, rows)), Some(menu)) = (&l.menu, o.menu) {
             for (i, (r, label)) in rows.iter().zip(labels(menu)).enumerate() {
+                let label = if o.filtered && label == text::ONLY_FAVORITES { text::ALL_PHOTOS } else { label };
                 let hot = o.hover == Some(Hit::MenuItem(i));
                 if hot {
                     ctx.FillRoundedRectangle(&rounded(*r, 6.0 * o.scale), p.with(&HOVER));

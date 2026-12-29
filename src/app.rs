@@ -51,6 +51,10 @@ pub enum Command {
     /// Gira la vista 90° en sentido horario. No cambia el archivo.
     Rotate,
     Favorite,
+    /// Muestra solo las favoritas de la carpeta, o vuelve a mostrar todas.
+    ToggleFavorites(Instant),
+    /// Copia las favoritas de la carpeta a otra que elige el usuario.
+    CopyFavorites(Instant),
     /// Quita la foto visible. Irá a la Papelera si no se deshace.
     Delete(Instant),
     Undo,
@@ -89,6 +93,8 @@ pub enum Effect {
     Recycle(PathBuf),
     /// Llamar a `Expire` cuando pase este tiempo. Reemplaza al anterior.
     WaitNotice(Duration),
+    /// Preguntar una carpeta y copiar allí estas fotos.
+    CopyTo(Vec<PathBuf>),
     /// Acción, foto y cuartos de vuelta.
     Do(Action, PathBuf, u8),
     Quit,
@@ -118,6 +124,8 @@ pub struct App {
     pub panel: bool,
     /// La tira de miniaturas está fijada.
     pub strip: bool,
+    /// Solo se recorren las favoritas.
+    pub filtered: bool,
     /// Últimos datos recibidos, que pueden ser de una foto anterior.
     info: Option<(PathBuf, Info)>,
     /// Foto cuyos datos ya se pidieron.
@@ -153,6 +161,7 @@ impl App {
             store: Store::default(),
             panel: false,
             strip: false,
+            filtered: false,
             info: None,
             asked: None,
             win: (1.0, 1.0),
@@ -199,6 +208,7 @@ impl App {
                 // Si se vuelve a abrir la foto eliminada, es que se quiere conservar.
                 self.pending.take_if(|(e, _)| same_path(&e.path, &path));
                 self.folder = None;
+                self.filtered = false;
                 // Sin la lista anterior no se sabría si alguna cambió entretanto.
                 self.cache = Cache::new(CACHE_BYTES);
                 self.stale = false;
@@ -273,6 +283,30 @@ impl App {
                 self.store.toggle_favorite(&k.path);
                 vec![Effect::Save, Effect::Redraw]
             }
+            Command::ToggleFavorites(_) if self.filtered => {
+                // Las demás ya no están en la lista: hay que volver a leerla.
+                self.filtered = false;
+                vec![Effect::Refresh, Effect::Redraw]
+            }
+            Command::ToggleFavorites(now) => {
+                if self.favorites().is_empty() {
+                    return self.run(Command::Notify(text::NO_FAVORITES, now));
+                }
+                let before = self.current_path().map(Path::to_path_buf);
+                let Some(f) = self.folder.as_mut() else { return Vec::new() };
+                f.hide(|p| !self.store.favorite(p));
+                self.filtered = true;
+                if self.current_path() != before.as_deref() {
+                    return self.show();
+                }
+                let mut effects = self.request();
+                effects.push(Effect::Redraw);
+                effects
+            }
+            Command::CopyFavorites(now) => match self.favorites() {
+                none if none.is_empty() => self.run(Command::Notify(text::NO_FAVORITES, now)),
+                files => vec![Effect::CopyTo(files)],
+            },
             Command::Delete(now) => {
                 // Solo se elimina lo que se está viendo.
                 let current = self.folder.as_ref().and_then(Folder::current);
@@ -352,7 +386,8 @@ impl App {
                 let Some(f) = self.folder.as_mut().filter(|f| i < f.entries.len() && i != f.index) else {
                     return Vec::new();
                 };
-                f.index = i;
+                let from = std::mem::replace(&mut f.index, i);
+                self.leave(from);
                 self.show()
             }
             Command::ToggleInfo => {
@@ -503,7 +538,30 @@ impl App {
     }
 
     fn step(&mut self, delta: isize) -> Vec<Effect> {
-        if self.folder.as_mut().is_some_and(|f| f.step(delta)) { self.show() } else { Vec::new() }
+        let Some(f) = self.folder.as_mut() else { return Vec::new() };
+        let from = f.index;
+        if !f.step(delta) {
+            return Vec::new();
+        }
+        self.leave(from);
+        self.show()
+    }
+
+    /// Favoritas de la carpeta actual, en orden.
+    fn favorites(&self) -> Vec<PathBuf> {
+        let entries = self.folder.iter().flat_map(|f| &f.entries);
+        entries.filter(|e| self.store.favorite(&e.path)).map(|e| e.path.clone()).collect()
+    }
+
+    /// Al ver solo favoritas, la foto a la que se le quitó la estrella sale de la lista cuando se pasa a otra.
+    fn leave(&mut self, from: usize) {
+        let Some(f) = self.folder.as_mut().filter(|_| self.filtered) else { return };
+        if f.entries.get(from).is_some_and(|e| !self.store.favorite(&e.path)) {
+            f.entries.remove(from);
+            if from < f.index {
+                f.index -= 1;
+            }
+        }
     }
 
     fn refreshed(&mut self, mut fresh: Folder) -> Vec<Effect> {
@@ -512,6 +570,13 @@ impl App {
         let Some(old) = self.folder.as_ref() else { return Vec::new() };
         if !same_path(&old.dir, &fresh.dir) {
             return Vec::new();
+        }
+        if self.filtered {
+            self.filtered = fresh.entries.iter().any(|e| self.store.favorite(&e.path));
+        }
+        if self.filtered {
+            let visible = old.current().map(|e| e.path.as_path());
+            fresh.hide(|p| !self.store.favorite(p) && !visible.is_some_and(|v| same_path(v, p)));
         }
         // Fotos editadas o reemplazadas desde la última lectura.
         let known: std::collections::HashMap<&Path, (u64, u64)> =
@@ -1406,5 +1471,96 @@ mod tests {
         a.shown = Some(key(8));
         a.canvas = Canvas::Photo(pic(8));
         assert_eq!(a.run(Command::Delete(now)), []);
+    }
+
+    /// Nueve fotos con las favoritas indicadas.
+    fn starred(current: usize, ids: &[usize]) -> App {
+        let mut a = app(current, &[]);
+        for i in ids {
+            a.store.toggle_favorite(&path(*i));
+        }
+        a
+    }
+
+    #[test]
+    fn filter_walks_only_favorites() {
+        let now = Instant::now();
+        let mut a = starred(3, &[1, 5, 8]);
+        let e = a.run(Command::ToggleFavorites(now));
+        assert!(a.filtered);
+        assert_eq!(names(&a), [path(1), path(5), path(8)]);
+        assert_eq!(a.current_path(), Some(path(5).as_path()), "la 3 no es favorita: pasa a la siguiente");
+        assert_eq!(wants(&e), [key(5), key(8), key(1)]);
+        a.run(Command::Next);
+        assert_eq!(a.current_path(), Some(path(8).as_path()));
+        assert!(a.at_end());
+        // Volver a la vista completa relee la carpeta y no cambia de foto.
+        assert!(a.run(Command::ToggleFavorites(now)).contains(&Effect::Refresh));
+        a.run(Command::Refreshed(folder(0..9, 8, &[])));
+        assert_eq!((names(&a).len(), a.current_path()), (9, Some(path(8).as_path())));
+    }
+
+    #[test]
+    fn filter_keeps_the_visible_favorite() {
+        let mut a = starred(3, &[3, 5]);
+        a.run(Command::ToggleFavorites(Instant::now()));
+        assert_eq!((shown(&a), names(&a)), (Some(3), vec![path(3), path(5)]));
+    }
+
+    #[test]
+    fn filter_without_favorites_only_tells() {
+        let mut a = starred(3, &[]);
+        let e = a.run(Command::ToggleFavorites(Instant::now()));
+        assert!(!a.filtered && e.contains(&Effect::Redraw));
+        assert_eq!(a.notice(), Some((text::NO_FAVORITES, false)));
+        assert_eq!((names(&a).len(), shown(&a)), (9, Some(3)));
+    }
+
+    #[test]
+    fn filter_survives_a_refresh_and_adds_nothing_else() {
+        let mut a = starred(5, &[1, 5]);
+        a.run(Command::ToggleFavorites(Instant::now()));
+        a.run(Command::Refreshed(folder(0..9, 5, &[])));
+        assert_eq!((names(&a), shown(&a)), (vec![path(1), path(5)], Some(5)));
+        // Si las favoritas desaparecen del disco, se vuelve a ver el resto.
+        a.run(Command::Refreshed(folder(6..9, 6, &[])));
+        assert_eq!((a.filtered, names(&a).len()), (false, 3));
+    }
+
+    #[test]
+    fn unstarred_photo_leaves_when_moving_on() {
+        let mut a = starred(3, &[1, 3, 5]);
+        a.run(Command::ToggleFavorites(Instant::now()));
+        a.run(Command::Favorite);
+        a.run(Command::Refreshed(folder(0..9, 3, &[])));
+        assert_eq!((names(&a).len(), shown(&a)), (3, Some(3)), "se puede rectificar");
+        a.run(Command::Next);
+        assert_eq!((names(&a), a.current_path()), (vec![path(1), path(5)], Some(path(5).as_path())));
+        a.on_done(done(5));
+        a.run(Command::Favorite);
+        a.run(Command::GoTo(0));
+        assert_eq!((names(&a), a.current_path()), (vec![path(1)], Some(path(1).as_path())));
+    }
+
+    #[test]
+    fn opening_a_photo_shows_the_whole_folder() {
+        let mut a = starred(3, &[3]);
+        a.run(Command::ToggleFavorites(Instant::now()));
+        a.run(Command::Open(path(4)));
+        a.run(Command::Listed(path(4), Ok(folder(0..9, 4, &[]))));
+        assert_eq!((a.filtered, names(&a).len()), (false, 9));
+    }
+
+    #[test]
+    fn copies_the_favorites_of_this_folder() {
+        let now = Instant::now();
+        let mut a = starred(3, &[1, 5]);
+        a.store.toggle_favorite(Path::new("D:\\otra\\7.jpg"));
+        assert_eq!(a.run(Command::CopyFavorites(now)), [Effect::CopyTo(vec![path(1), path(5)])]);
+        a.run(Command::ToggleFavorites(now));
+        assert_eq!(a.run(Command::CopyFavorites(now)), [Effect::CopyTo(vec![path(1), path(5)])]);
+        let mut none = starred(3, &[]);
+        none.run(Command::CopyFavorites(now));
+        assert_eq!(none.notice(), Some((text::NO_FAVORITES, false)));
     }
 }

@@ -158,13 +158,23 @@ pub fn zoom_command(item: usize) -> Command {
 pub fn labels(menu: Menu) -> Vec<&'static str> {
     match menu {
         Menu::Zoom => ZOOM_LEVELS.iter().map(|l| l.0).collect(),
-        Menu::More => vec![text::REVEAL, text::COPY_PATH, text::WALLPAPER, text::DELETE, text::DEFAULT_APPS],
+        Menu::More => vec![
+            text::ONLY_FAVORITES,
+            text::COPY_FAVORITES,
+            text::REVEAL,
+            text::COPY_PATH,
+            text::WALLPAPER,
+            text::DELETE,
+            text::DEFAULT_APPS,
+        ],
     }
 }
 
 /// Orden de cada fila del menú `…`.
 pub fn more_command(item: usize, now: Instant) -> Option<Command> {
     Some(match labels(Menu::More).get(item).copied()? {
+        text::ONLY_FAVORITES => Command::ToggleFavorites(now),
+        text::COPY_FAVORITES => Command::CopyFavorites(now),
         text::REVEAL => Command::Do(Action::Reveal),
         text::COPY_PATH => Command::Do(Action::CopyPath),
         text::WALLPAPER => Command::Do(Action::Wallpaper),
@@ -788,23 +798,36 @@ mod tests {
     }
 
     #[test]
-    fn more_menu_stays_inside_and_runs_the_five_actions() {
+    fn more_menu_stays_inside_and_runs_its_actions() {
         for win in [(480.0, 360.0), (1920.0, 1200.0)] {
             for s in [1.0, 1.5] {
                 let l = compose((win.0 * s, win.1 * s), s, &Parts { menu: Some(Menu::More), ..parts() });
                 let (r, rows) = l.menu.unwrap();
                 assert!(r.x >= 0.0 && r.x + r.w <= win.0 * s && r.y >= l.titlebar.h && r.y + r.h <= l.dock.y);
-                assert_eq!(rows.len(), 5);
+                assert_eq!(rows.len(), 7);
             }
         }
         let t = Instant::now();
-        assert_eq!(labels(Menu::More), [text::REVEAL, text::COPY_PATH, text::WALLPAPER, text::DELETE, text::DEFAULT_APPS]);
-        assert!(matches!(more_command(0, t), Some(Command::Do(Action::Reveal))));
-        assert!(matches!(more_command(1, t), Some(Command::Do(Action::CopyPath))));
-        assert!(matches!(more_command(2, t), Some(Command::Do(Action::Wallpaper))));
-        assert!(matches!(more_command(3, t), Some(Command::Delete(_))));
-        assert!(matches!(more_command(4, t), Some(Command::Do(Action::DefaultApps))));
-        assert!(more_command(5, t).is_none());
+        assert_eq!(
+            labels(Menu::More),
+            [
+                text::ONLY_FAVORITES,
+                text::COPY_FAVORITES,
+                text::REVEAL,
+                text::COPY_PATH,
+                text::WALLPAPER,
+                text::DELETE,
+                text::DEFAULT_APPS
+            ]
+        );
+        assert!(matches!(more_command(0, t), Some(Command::ToggleFavorites(_))));
+        assert!(matches!(more_command(1, t), Some(Command::CopyFavorites(_))));
+        assert!(matches!(more_command(2, t), Some(Command::Do(Action::Reveal))));
+        assert!(matches!(more_command(3, t), Some(Command::Do(Action::CopyPath))));
+        assert!(matches!(more_command(4, t), Some(Command::Do(Action::Wallpaper))));
+        assert!(matches!(more_command(5, t), Some(Command::Delete(_))));
+        assert!(matches!(more_command(6, t), Some(Command::Do(Action::DefaultApps))));
+        assert!(more_command(7, t).is_none());
     }
 
     #[test]

@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement, w};
 
 use crate::decode::{ColorSource, Detail, Picture, decode, orient, with_factory};
+use crate::folder::same_path;
 use crate::metadata::is_rgb;
 use crate::store::data_dir;
 use crate::text;
@@ -383,6 +384,45 @@ fn recycle_to(path: &Path) -> std::result::Result<Option<PathBuf>, RecycleError>
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyError {
+    SameFolder,
+    /// Se canceló, se omitió alguna o alguna falló.
+    Partial,
+}
+
+/// Copia archivos con la ventana de progreso de Windows. `quiet` la oculta.
+pub fn copy_to(files: &[PathBuf], dir: &Path, quiet: bool) -> std::result::Result<(), CopyError> {
+    if files.iter().any(|f| f.parent().is_some_and(|p| same_path(p, dir))) {
+        return Err(CopyError::SameFolder);
+    }
+    let _com = Sta::start();
+    // SAFETY: objetos de este hilo, soltados antes de cerrar COM.
+    let all = unsafe {
+        (|| -> Result<bool> {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            // Sin FOF_NOCONFIRMATION: si ya existe un archivo, Windows pregunta qué hacer.
+            let ui = if quiet { FOF_SILENT | FOF_NOERRORUI } else { FOF_ALLOWUNDO };
+            op.SetOperationFlags(ui | FOF_NOCONFIRMMKDIR)?;
+            let to: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(dir), None)?;
+            let mut added = 0;
+            for f in files {
+                // Una que ya no está no impide copiar las demás.
+                let item: Result<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(f.as_path()), None);
+                if let Ok(item) = item {
+                    op.CopyItem(&item, &to, None, None)?;
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                op.PerformOperations()?;
+            }
+            Ok(added == files.len() && !op.GetAnyOperationsAborted()?.as_bool())
+        })()
+    };
+    if all == Ok(true) { Ok(()) } else { Err(CopyError::Partial) }
+}
+
 /// Abre la carpeta de la foto con ella seleccionada.
 fn reveal(path: &Path) -> Result<()> {
     let _com = Sta::start();
@@ -561,5 +601,30 @@ mod tests {
             assert_eq!((p.w, p.h), if turns == 1 { (3, 2) } else { (2, 3) });
             assert_eq!(fs::read_dir(t.0.join("Dioptra")).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn copies_files_and_keeps_the_originals() {
+        let t = Temp::new("copy");
+        let files = [t.file("Ñandú 📷.CR2"), t.file("b.jpg")];
+        let dir = t.0.join("elegidas");
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(copy_to(&files, &dir, true), Ok(()));
+        for f in &files {
+            assert_eq!(fs::read(f).unwrap(), b"prueba del visor");
+            assert_eq!(fs::read(dir.join(f.file_name().unwrap())).unwrap(), b"prueba del visor");
+        }
+        assert_eq!(copy_to(&files, &t.0, true), Err(CopyError::SameFolder));
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 3, "no crea duplicados junto a los originales");
+    }
+
+    #[test]
+    fn one_missing_file_does_not_stop_the_rest() {
+        let t = Temp::new("copy-missing");
+        let files = [t.0.join("no.jpg"), t.file("b.jpg")];
+        let dir = t.0.join("elegidas");
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(copy_to(&files, &dir, true), Err(CopyError::Partial));
+        assert!(dir.join("b.jpg").exists());
     }
 }

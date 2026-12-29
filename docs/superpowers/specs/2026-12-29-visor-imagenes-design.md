@@ -162,3 +162,12 @@ Versiones de dependencias, detalles de animación, dibujo de iconos, número de 
 
 La aplicación se llama **Dioptra**. El icono sale del logo del usuario (`assets/logo.webp`), con fondo transparente, de 16 a 256 px.
 El ejecutable es `dioptra.exe` y los ajustes se guardan en `%LOCALAPPDATA%\Dioptra\dioptra.json`.
+
+## Favoritas (2026-12-29)
+
+- **Solo favoritas** (`Mayús+S` o menú `…`): las flechas, la tira y el contador recorren solo las favoritas de la carpeta. El contador lleva una estrella.
+  Si la foto actual no es favorita, pasa a la más cercana. Al quitar una estrella, la foto sale de la vista al pasar a otra, para poder rectificar.
+  Abrir otra foto o reiniciar vuelve a mostrar todas.
+- **Copiar favoritas a…** (menú `…`): copia los archivos con estrella de la carpeta actual mediante la copia de Windows (progreso, cancelar y conflictos).
+  No modifica los originales. Las que solo están en la nube se descargan, porque el usuario lo pide.
+- Descartado: copiar también el RAW o JPEG hermano, y recordar la vista entre sesiones.

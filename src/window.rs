@@ -33,7 +33,7 @@ use crate::instance;
 use crate::metadata::{self, Info};
 use crate::overlay::{Overlay, Thumb};
 use crate::render::{Renderer, is_lost};
-use crate::shell::{self, Action, RecycleError, Reply};
+use crate::shell::{self, Action, CopyError, RecycleError, Reply};
 use crate::store::{self, Store};
 use crate::text;
 use crate::thumbs::{Thumbs, thumbnail};
@@ -112,7 +112,7 @@ struct Viewer {
     saver: Pool<Store>,
     /// Un solo hilo: lo último que se copia es lo que queda.
     actions: Pool<(Action, PathBuf, u8)>,
-    /// Hilos que mueven archivos a la Papelera. Se esperan antes de salir.
+    /// Hilos que mueven o copian archivos. Se esperan antes de salir.
     recycling: Vec<std::thread::JoinHandle<()>>,
     thumbs: Thumbs,
     thumb_pool: Pool<(Entry, u32)>,
@@ -214,13 +214,17 @@ impl Viewer {
                 .folder
                 .as_ref()
                 .filter(|f| !f.entries.is_empty())
-                .map_or(String::new(), |f| format!("{} / {}", f.index + 1, f.entries.len())),
+                .map_or(String::new(), |f| {
+                    let star = if app.filtered { "★ " } else { "" };
+                    format!("{star}{} / {}", f.index + 1, f.entries.len())
+                }),
             zoom: format!("{:.0} %", app.view.zoom * 100.0),
             menu: self.ui.menu,
             notice: app.notice().map_or("", |n| n.0),
             level,
             maximized,
             fullscreen: app.fullscreen,
+            filtered: app.filtered,
             favorite: app.current_path().is_some_and(|p| app.store.favorite(p)),
             rows: app.info().map(ui::info_rows).unwrap_or_default(),
             histogram: app.info().map(|i| i.histogram.clone()),
@@ -283,6 +287,22 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
             Effect::WaitNotice(time) => {
                 // SAFETY: temporizador de una ventana propia. Reemplaza al anterior.
                 unsafe { SetTimer(Some(hwnd), TIMER_NOTICE, time.as_millis() as u32 + 10, None) };
+            }
+            Effect::CopyTo(files) => {
+                // El diálogo atiende mensajes de la ventana: no puede haber préstamos activos.
+                let Ok(dir) = pick_folder(hwnd) else { continue };
+                with(hwnd, |v| {
+                    let mail = v.mail.clone();
+                    v.recycling.retain(|t| !t.is_finished());
+                    v.recycling.push(std::thread::spawn(move || {
+                        let notice = match shell::copy_to(&files, &dir, false) {
+                            Ok(()) => text::FAVORITES_COPIED,
+                            Err(CopyError::SameFolder) => text::SAME_FOLDER,
+                            Err(CopyError::Partial) => text::FAVORITES_PARTIAL,
+                        };
+                        mail.send(Event::Reply(Reply::Notice(notice)));
+                    }));
+                });
             }
             Effect::Animate => invalidate(hwnd),
             Effect::SetFullscreen(on) => set_fullscreen(hwnd, on),
@@ -643,6 +663,26 @@ fn open_dialog(hwnd: HWND) -> Result<PathBuf> {
             pszName: w!("Fotos"),
             pszSpec: PCWSTR(types.as_ptr()),
         }])?;
+        chosen(hwnd, &dialog)
+    }
+}
+
+/// Pregunta a qué carpeta copiar.
+fn pick_folder(hwnd: HWND) -> Result<PathBuf> {
+    // SAFETY: COM se inicia en este hilo.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        dialog.SetTitle(&HSTRING::from(text::COPY_FAVORITES))?;
+        chosen(hwnd, &dialog)
+    }
+}
+
+/// Muestra el diálogo y devuelve lo elegido.
+unsafe fn chosen(hwnd: HWND, dialog: &IFileOpenDialog) -> Result<PathBuf> {
+    // SAFETY: la ruta devuelta se libera tras copiarla.
+    unsafe {
         dialog.Show(Some(hwnd))?;
         let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let path = PathBuf::from(HSTRING::from_wide(name.as_wide()).to_os_string());
@@ -887,7 +927,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     VK_S if !ctrl && lp.0 & KEY_REPEAT == 0 => {
                         // Los controles muestran la estrella como respuesta.
                         with(hwnd, |v| v.ui.fader.activity(Instant::now()));
-                        send(hwnd, Command::Favorite);
+                        let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                        send(hwnd, if shift { Command::ToggleFavorites(Instant::now()) } else { Command::Favorite });
                         arm_ui_timer(hwnd);
                     }
                     VK_DELETE if lp.0 & KEY_REPEAT == 0 => {

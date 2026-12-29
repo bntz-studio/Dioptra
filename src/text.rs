@@ -30,6 +30,14 @@ pub const REVEAL: &str = "Abrir en el Explorador";
 pub const COPY_PATH: &str = "Copiar ruta";
 pub const WALLPAPER: &str = "Fondo de pantalla";
 pub const DELETE: &str = "Eliminar";
+pub const ONLY_FAVORITES: &str = "Solo favoritas";
+/// Sustituye a la anterior cuando ya solo se ven favoritas.
+pub const ALL_PHOTOS: &str = "Ver todas";
+pub const COPY_FAVORITES: &str = "Copiar favoritas a…";
+pub const NO_FAVORITES: &str = "No hay favoritas en esta carpeta";
+pub const FAVORITES_COPIED: &str = "Favoritas copiadas";
+pub const FAVORITES_PARTIAL: &str = "No se copiaron todas las favoritas";
+pub const SAME_FOLDER: &str = "Las favoritas ya están en esa carpeta";
 pub const DEFAULT_APPS: &str = "Aplicaciones predeterminadas";
 /// Etiquetas del panel de información.
 pub const CAMERA: &str = "Cámara";
