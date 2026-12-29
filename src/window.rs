@@ -172,10 +172,10 @@ fn process_age_ms() -> f64 {
 /// Avanza una foto ya precargada y mide cuánto tarda en presentarse.
 fn bench_tick(hwnd: HWND) {
     let Some(Some((ready, finished))) = with(hwnd, |v| {
-        let ready = v.app.is_ready(1);
+        let (ready, last) = (v.app.is_ready(1), v.app.at_end());
         let b = v.bench.as_mut()?;
         b.ticks += 1;
-        Some((ready, b.steps.len() >= BENCH_STEPS || b.ticks > 1500))
+        Some((ready, b.steps.len() >= BENCH_STEPS || b.ticks > 1500 || last))
     }) else {
         return;
     };

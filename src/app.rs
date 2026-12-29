@@ -77,6 +77,11 @@ impl App {
         self.neighbor(delta).is_some_and(|p| self.cache.get(&Key { path: p, detail: self.fit }).is_some())
     }
 
+    /// No quedan fotos por delante.
+    pub fn at_end(&self) -> bool {
+        self.folder.as_ref().is_some_and(|f| f.index + 1 >= f.entries.len())
+    }
+
     fn neighbor(&self, delta: isize) -> Option<PathBuf> {
         let f = self.folder.as_ref()?;
         Some(f.entries.get(f.index.checked_add_signed(delta)?)?.path.clone())

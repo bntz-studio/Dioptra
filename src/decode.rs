@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use windows::Win32::Foundation::{WINCODEC_ERR_COMPONENTNOTFOUND, WINCODEC_ERR_UNKNOWNIMAGEFORMAT};
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::core::Interface;
 
 use crate::tiff;
@@ -50,8 +50,10 @@ pub enum DecodeError {
 
 thread_local! {
     static FACTORY: windows::core::Result<IWICImagingFactory> = unsafe {
-        // Si el hilo ya tiene COM iniciado, se usa tal cual.
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // COM queda activo todo el proceso. Si se apagara al terminar el último hilo,
+        // soltar después esta fábrica cerraría el programa de golpe.
+        static COM: std::sync::Once = std::sync::Once::new();
+        COM.call_once(|| drop(CoIncrementMTAUsage()));
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
     };
 }
