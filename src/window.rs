@@ -994,7 +994,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             move |(e, _), r| to.send(Event::Thumb(e, r.flatten())),
         );
         let store = std::thread::spawn(|| match store::data_dir() {
-            Some(dir) => Store::load(dir.join("visor.json")),
+            Some(dir) => Store::load(dir.join("dioptra.json")),
             None => Store::default(),
         });
         let saver = Pool::start(1, false, |s: &Store| s.save().is_ok(), |_, _| {});
@@ -1041,7 +1041,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             &name,
-            w!("Visor"),
+            w!("Dioptra"),
             WS_OVERLAPPEDWINDOW,
             work.left + (work.right - work.left - w) / 2,
             work.top + (work.bottom - work.top - h) / 2,

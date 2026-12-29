@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use visor::install::{Places, install_in, uninstall_in};
+use dioptra::install::{Places, install_in, uninstall_in};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
 use windows::core::{HSTRING, PCWSTR};
@@ -30,7 +30,7 @@ fn write(key: &str, name: &str) {
 struct Sandbox(HSTRING);
 impl Sandbox {
     fn new() -> Sandbox {
-        let name = HSTRING::from(format!("Software\\VisorPrueba-{}", std::process::id()));
+        let name = HSTRING::from(format!("Software\\DioptraPrueba-{}", std::process::id()));
         let mut key = HKEY::default();
         // SAFETY: este archivo tiene una sola prueba, así que nadie más usa el registro aquí.
         unsafe {
@@ -55,11 +55,11 @@ impl Drop for Sandbox {
 fn uninstall_removes_only_own_keys() {
     let sandbox = Sandbox::new();
     assert_eq!(read("Environment", Some("TEMP")), None, "debe verse la rama de prueba, no la real");
-    let dir = std::env::temp_dir().join(format!("visor-install-{} ñ", std::process::id()));
-    let places = Places { programs: dir.join("Visor"), menu: dir.join("menu") };
+    let dir = std::env::temp_dir().join(format!("dioptra-install-{} ñ", std::process::id()));
+    let places = Places { programs: dir.join("Dioptra"), menu: dir.join("menu") };
     fs::create_dir_all(&places.menu).unwrap();
     let source = dir.join("descargado.exe");
-    fs::copy(env!("CARGO_BIN_EXE_visor"), &source).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_dioptra"), &source).unwrap();
     // Lo que otros programas tenían antes.
     let list = "Software\\Classes\\.jpg\\OpenWithProgids";
     write(list, "Otra.App");
@@ -67,17 +67,17 @@ fn uninstall_removes_only_own_keys() {
     fs::write(places.menu.join("Otra.lnk"), b"x").unwrap();
 
     let exe = install_in(&places, &source).unwrap();
-    assert_eq!(exe, places.programs.join("visor.exe"));
+    assert_eq!(exe, places.programs.join("dioptra.exe"));
     assert_eq!(fs::read(&exe).unwrap(), fs::read(&source).unwrap());
-    assert!(places.menu.join("Visor.lnk").exists());
-    let command = "Software\\Classes\\Visor.Imagen\\shell\\open\\command";
+    assert!(places.menu.join("Dioptra.lnk").exists());
+    let command = "Software\\Classes\\Dioptra.Imagen\\shell\\open\\command";
     assert_eq!(read(command, None), Some(format!("\"{}\" \"%1\"", exe.display())));
-    assert_eq!(read(list, Some("Visor.Imagen")).as_deref(), Some(""));
+    assert_eq!(read(list, Some("Dioptra.Imagen")).as_deref(), Some(""));
 
     // Actualizar con el visor abierto: un programa en marcha no se puede sobrescribir.
     let mut child = std::process::Command::new(&exe)
         .env("LOCALAPPDATA", &dir)
-        .env("VISOR_INSTANCIA", format!("instalar-{}", std::process::id()))
+        .env("DIOPTRA_INSTANCIA", format!("instalar-{}", std::process::id()))
         .spawn()
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(400));
@@ -92,10 +92,10 @@ fn uninstall_removes_only_own_keys() {
 
     fs::write(places.programs.join("mio.txt"), b"x").unwrap();
     uninstall_in(&places).unwrap();
-    assert!(!exe.exists() && !places.menu.join("Visor.lnk").exists());
+    assert!(!exe.exists() && !places.menu.join("Dioptra.lnk").exists());
     assert_eq!(read(command, None), None);
-    assert_eq!(read(list, Some("Visor.Imagen")), None);
-    assert_eq!(read("Software\\RegisteredApplications", Some("Visor")), None);
+    assert_eq!(read(list, Some("Dioptra.Imagen")), None);
+    assert_eq!(read("Software\\RegisteredApplications", Some("Dioptra")), None);
     // Lo ajeno sigue intacto.
     assert_eq!(read(list, Some("Otra.App")).as_deref(), Some(""));
     assert_eq!(read("Software\\RegisteredApplications", Some("Otra")).as_deref(), Some(""));

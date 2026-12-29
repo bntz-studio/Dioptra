@@ -37,7 +37,7 @@ impl PartialEq for Store {
 
 /// Carpeta de datos del visor.
 pub fn data_dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Visor"))
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Dioptra"))
 }
 
 fn key(p: &Path) -> String {
@@ -155,12 +155,12 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new(name: &str) -> Temp {
-            let dir = std::env::temp_dir().join(format!("visor-store-{name}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("dioptra-store-{name}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             Temp(dir)
         }
         fn file(&self) -> PathBuf {
-            self.0.join("visor.json")
+            self.0.join("dioptra.json")
         }
     }
     impl Drop for Temp {
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let t = Temp::new("round");
-        let file = t.0.join("nueva").join("visor.json");
+        let file = t.0.join("nueva").join("dioptra.json");
         let mut s = Store::load(file.clone());
         assert!(!s.favorite(A.as_ref()) && s.rotation(A.as_ref()) == 0 && !s.info_visible());
         assert!(s.toggle_favorite(A.as_ref()));
@@ -210,7 +210,7 @@ mod tests {
         fs::write(t.file(), "{roto").unwrap();
         let mut s = Store::load(t.file());
         assert!(!s.info_visible());
-        assert_eq!(fs::read_to_string(t.0.join("visor.json.bak")).unwrap(), "{roto");
+        assert_eq!(fs::read_to_string(t.0.join("dioptra.json.bak")).unwrap(), "{roto");
         s.set_info_visible(true);
         s.save().unwrap();
         assert!(Store::load(t.file()).info_visible());
@@ -233,7 +233,7 @@ mod tests {
         s.save().unwrap();
         let before = fs::read(t.file()).unwrap();
         // Una carpeta con el nombre del temporal impide escribirlo.
-        fs::create_dir(t.0.join("visor.json.tmp")).unwrap();
+        fs::create_dir(t.0.join("dioptra.json.tmp")).unwrap();
         s.toggle_favorite("C:/b.jpg".as_ref());
         assert!(s.save().is_err());
         assert_eq!(fs::read(t.file()).unwrap(), before);

@@ -2,13 +2,13 @@
 
 use std::path::PathBuf;
 
-use visor::{install, instance, shell, text, window};
+use dioptra::{install, instance, shell, text, window};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MESSAGEBOX_STYLE, MessageBoxW};
 use windows::core::{HSTRING, w};
 
 fn say(message: &str, icon: MESSAGEBOX_STYLE) {
     // SAFETY: cadenas válidas durante la llamada.
-    unsafe { MessageBoxW(None, &HSTRING::from(message), w!("Visor"), icon) };
+    unsafe { MessageBoxW(None, &HSTRING::from(message), w!("Dioptra"), icon) };
 }
 
 fn report(result: std::io::Result<()>, done: &str, failed: &str) -> bool {

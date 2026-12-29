@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use visor::shell::path_clip;
+use dioptra::shell::path_clip;
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::Memory::GlobalLock;

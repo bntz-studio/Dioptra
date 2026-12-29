@@ -157,3 +157,8 @@ Recorte, compartir, SVG, inglés, revelado RAW completo, GIF animado (se ve el p
 ## 10. A criterio de quien lo construya
 
 Versiones de dependencias, detalles de animación, dibujo de iconos, número de hilos y herramienta del instalador, siempre que se respeten las secciones 5 y 7.
+
+## Nombre e icono (2026-12-29)
+
+La aplicación se llama **Dioptra**. El icono sale del logo del usuario (`assets/logo.webp`), con fondo transparente, de 16 a 256 px.
+El ejecutable es `dioptra.exe` y los ajustes se guardan en `%LOCALAPPDATA%\Dioptra\dioptra.json`.

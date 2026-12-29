@@ -12,9 +12,9 @@ fn resource_compiler() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=assets");
     println!("cargo:rerun-if-changed=build.rs");
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("visor.res");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("dioptra.res");
     let built = resource_compiler().is_some_and(|rc| {
-        let run = Command::new(rc).arg("/nologo").arg("/fo").arg(&out).arg("assets\\visor.rc").status();
+        let run = Command::new(rc).arg("/nologo").arg("/fo").arg(&out).arg("assets\\dioptra.rc").status();
         run.is_ok_and(|s| s.success())
     });
     if built {

@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn makes_a_real_thumbnail() {
-        let path = std::env::temp_dir().join(format!("visor-mini-{}.jpg", std::process::id()));
+        let path = std::env::temp_dir().join(format!("dioptra-mini-{}.jpg", std::process::id()));
         let jpeg =
             crate::decode::sample::encode(&GUID_ContainerFormatJpeg, 600, 400, |_, _| [0, 0, 255]);
         std::fs::write(&path, jpeg).unwrap();

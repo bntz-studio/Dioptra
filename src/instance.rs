@@ -15,9 +15,9 @@ const PATIENCE: Duration = Duration::from_secs(3);
 
 /// Nombre de la clase de ventana y del cerrojo. Las pruebas añaden un sufijo para no hablar con el visor del usuario.
 pub fn name() -> HSTRING {
-    match std::env::var("VISOR_INSTANCIA") {
-        Ok(suffix) => format!("Visor.{suffix}").into(),
-        Err(_) => "Visor.Ventana".into(),
+    match std::env::var("DIOPTRA_INSTANCIA") {
+        Ok(suffix) => format!("Dioptra.{suffix}").into(),
+        Err(_) => "Dioptra.Ventana".into(),
     }
 }
 

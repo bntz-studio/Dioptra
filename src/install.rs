@@ -14,10 +14,10 @@ use crate::folder::{EXTENSIONS, same_path};
 use crate::shell::Sta;
 use crate::text;
 
-const PROG_ID: &str = "Visor.Imagen";
-const APP: &str = "Software\\Visor";
+const PROG_ID: &str = "Dioptra.Imagen";
+const APP: &str = "Software\\Dioptra";
 const REGISTERED: &str = "Software\\RegisteredApplications";
-const UNINSTALL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Visor";
+const UNINSTALL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Dioptra";
 
 /// Valor que se escribe bajo HKEY_CURRENT_USER.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,13 +42,13 @@ pub struct Places {
 
 impl Places {
     fn of_user() -> io::Result<Places> {
-        Ok(Places { programs: known_folder(&FOLDERID_UserProgramFiles)?.join("Visor"), menu: known_folder(&FOLDERID_Programs)? })
+        Ok(Places { programs: known_folder(&FOLDERID_UserProgramFiles)?.join("Dioptra"), menu: known_folder(&FOLDERID_Programs)? })
     }
     fn exe(&self) -> PathBuf {
-        self.programs.join("visor.exe")
+        self.programs.join("dioptra.exe")
     }
     fn shortcut(&self) -> PathBuf {
-        self.menu.join("Visor.lnk")
+        self.menu.join("Dioptra.lnk")
     }
 }
 
@@ -88,7 +88,7 @@ pub fn plan(exe: &Path) -> Vec<RegWrite> {
         add(&format!("{capabilities}\\FileAssociations"), &format!(".{ext}"), text(PROG_ID));
         add(&open_with(ext), PROG_ID, text(""));
     }
-    add(REGISTERED, "Visor", text(&capabilities));
+    add(REGISTERED, "Dioptra", text(&capabilities));
     add(UNINSTALL, "DisplayName", text(text::APP));
     add(UNINSTALL, "DisplayIcon", text(&icon));
     add(UNINSTALL, "DisplayVersion", text(env!("CARGO_PKG_VERSION")));
@@ -121,7 +121,7 @@ fn unregister() -> io::Result<()> {
         for key in [format!("Software\\Classes\\{PROG_ID}"), APP.into(), UNINSTALL.into()] {
             gone(RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)))?;
         }
-        gone(RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(REGISTERED), &HSTRING::from("Visor")))?;
+        gone(RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(REGISTERED), &HSTRING::from("Dioptra")))?;
         for ext in EXTENSIONS {
             gone(RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(open_with(ext)), &HSTRING::from(PROG_ID)))?;
         }
@@ -149,13 +149,13 @@ fn create_shortcut(file: &Path, exe: &Path) -> io::Result<()> {
 /// Versiones anteriores que seguían abiertas al actualizar.
 fn leftovers(dir: &Path) -> Vec<PathBuf> {
     let files = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
-    files.filter(|p| p.extension().is_some_and(|e| e == "old") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("visor-"))).collect()
+    files.filter(|p| p.extension().is_some_and(|e| e == "old") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("dioptra-"))).collect()
 }
 
 /// Un nombre libre en `dir` para apartar un ejecutable en marcha.
 fn aside(dir: &Path) -> PathBuf {
     let id = std::process::id();
-    (0..).map(|i| dir.join(format!("visor-{id}-{i}.old"))).find(|p| !p.exists()).unwrap_or_default()
+    (0..).map(|i| dir.join(format!("dioptra-{id}-{i}.old"))).find(|p| !p.exists()).unwrap_or_default()
 }
 
 /// Windows no deja borrar un programa en marcha, pero sí moverlo.
@@ -173,7 +173,7 @@ pub fn install_in(p: &Places, source: &Path) -> io::Result<PathBuf> {
         let _ = fs::remove_file(old);
     }
     if !same_path(source, &exe) {
-        let new = p.programs.join("visor.new");
+        let new = p.programs.join("dioptra.new");
         fs::copy(source, &new)?;
         if exe.exists() {
             fs::rename(&exe, aside(&p.programs))?;
@@ -213,7 +213,7 @@ pub fn uninstall() -> io::Result<()> {
 mod tests {
     use super::*;
 
-    const EXE: &str = "C:\\Users\\Ñandú\\Mis programas\\visor.exe";
+    const EXE: &str = "C:\\Users\\Ñandú\\Mis programas\\dioptra.exe";
 
     fn text(key: &str, name: Option<&str>) -> String {
         let all = plan(Path::new(EXE));
@@ -229,11 +229,11 @@ mod tests {
         let all = plan(Path::new(EXE));
         assert!(!all.is_empty());
         for w in &all {
-            let own = ["Software\\Classes\\Visor.Imagen", "Software\\Visor\\", UNINSTALL].iter().any(|k| w.key.starts_with(k));
-            let shared = w.key == "Software\\RegisteredApplications" && w.name.as_deref() == Some("Visor")
+            let own = ["Software\\Classes\\Dioptra.Imagen", "Software\\Dioptra\\", UNINSTALL].iter().any(|k| w.key.starts_with(k));
+            let shared = w.key == "Software\\RegisteredApplications" && w.name.as_deref() == Some("Dioptra")
                 || w.key.starts_with("Software\\Classes\\.")
                     && w.key.ends_with("\\OpenWithProgids")
-                    && w.name.as_deref() == Some("Visor.Imagen");
+                    && w.name.as_deref() == Some("Dioptra.Imagen");
             assert!(own || shared, "{w:?}");
             // Nunca se cambia la aplicación predeterminada a espaldas del usuario.
             assert!(!w.key.contains("UserChoice"));
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn plan_quotes_path() {
-        let open = text("Software\\Classes\\Visor.Imagen\\shell\\open\\command", None);
+        let open = text("Software\\Classes\\Dioptra.Imagen\\shell\\open\\command", None);
         assert_eq!(open, format!("\"{EXE}\" \"%1\""));
         assert_eq!(text(UNINSTALL, Some("UninstallString")), format!("\"{EXE}\" --uninstall"));
     }
@@ -250,8 +250,8 @@ mod tests {
     #[test]
     fn plan_lists_all_supported_extensions() {
         for e in EXTENSIONS {
-            assert_eq!(text("Software\\Visor\\Capabilities\\FileAssociations", Some(&format!(".{e}"))), "Visor.Imagen");
-            text(&format!("Software\\Classes\\.{e}\\OpenWithProgids"), Some("Visor.Imagen"));
+            assert_eq!(text("Software\\Dioptra\\Capabilities\\FileAssociations", Some(&format!(".{e}"))), "Dioptra.Imagen");
+            text(&format!("Software\\Classes\\.{e}\\OpenWithProgids"), Some("Dioptra.Imagen"));
         }
     }
 }

@@ -5,8 +5,8 @@ use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use visor::decode::{Detail, decode};
-use visor::folder::is_cloud_only;
+use dioptra::decode::{Detail, decode};
+use dioptra::folder::is_cloud_only;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::GetCurrentProcess;
 

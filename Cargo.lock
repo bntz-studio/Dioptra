@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "dioptra"
+version = "0.1.0"
+dependencies = [
+ "kamadak-exif",
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+ "windows-numerics",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -117,18 +129,6 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "visor"
-version = "0.1.0"
-dependencies = [
- "kamadak-exif",
- "serde",
- "serde_json",
- "windows",
- "windows-core",
- "windows-numerics",
-]
 
 [[package]]
 name = "windows"

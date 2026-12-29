@@ -410,7 +410,7 @@ fn set_wallpaper(file: &Path) -> Result<()> {
 /// Página de Windows para elegir el visor como predeterminado.
 pub fn open_default_apps() -> Result<()> {
     let _com = Sta::start();
-    let page = w!("ms-settings:defaultapps?registeredAppUser=Visor");
+    let page = w!("ms-settings:defaultapps?registeredAppUser=Dioptra");
     // SAFETY: cadenas constantes. Un valor mayor que 32 indica éxito.
     let code = unsafe { ShellExecuteW(None, w!("open"), page, None, None, SW_SHOWNORMAL) };
     if code.0 as isize > 32 { Ok(()) } else { Err(E_FAIL.into()) }
@@ -442,7 +442,7 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new(name: &str) -> Temp {
-            let dir = std::env::temp_dir().join(format!("visor-shell-{name}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("dioptra-shell-{name}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             Temp(dir)
         }
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn missing_file_counts_as_deleted() {
-        assert_eq!(recycle(&std::env::temp_dir().join("visor-no-existe.jpg")), Ok(()));
+        assert_eq!(recycle(&std::env::temp_dir().join("dioptra-no-existe.jpg")), Ok(()));
     }
 
     #[test]
@@ -556,10 +556,10 @@ mod tests {
     fn wallpaper_is_an_upright_copy() {
         let t = Temp::new("wallpaper");
         for turns in [1, 0] {
-            let file = wallpaper_file(numbered(ColorSource::Srgb), turns, &t.0.join("Visor")).unwrap();
+            let file = wallpaper_file(numbered(ColorSource::Srgb), turns, &t.0.join("Dioptra")).unwrap();
             let p = decode(&file, Detail::Full, 100).unwrap();
             assert_eq!((p.w, p.h), if turns == 1 { (3, 2) } else { (2, 3) });
-            assert_eq!(fs::read_dir(t.0.join("Visor")).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(t.0.join("Dioptra")).unwrap().count(), 1);
         }
     }
 }

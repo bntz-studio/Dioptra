@@ -35,13 +35,13 @@ fn window_of(pid: u32) -> Option<HWND> {
 
 #[test]
 fn second_instance_sends_unicode_path() {
-    let dir = std::env::temp_dir().join(format!("visor-segunda-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("dioptra-segunda-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let start = |name: &str| {
         let path = dir.join(name);
         std::fs::write(&path, bmp(300, 200)).unwrap();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_visor"));
-        c.env("LOCALAPPDATA", &dir).env("VISOR_INSTANCIA", format!("segunda-{}", std::process::id()));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dioptra"));
+        c.env("LOCALAPPDATA", &dir).env("DIOPTRA_INSTANCIA", format!("segunda-{}", std::process::id()));
         c.arg(path).spawn().unwrap()
     };
     // Arrancan casi a la vez, como al abrir varias fotos juntas en el Explorador.
@@ -70,12 +70,12 @@ fn second_instance_sends_unicode_path() {
 
 #[test]
 fn opens_steps_and_exits_promptly() {
-    let dir = std::env::temp_dir().join(format!("visor-process-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("dioptra-process-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for i in 0..3 {
         std::fs::write(dir.join(format!("{i}.bmp")), bmp(1600, 1200)).unwrap();
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_visor"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dioptra"))
         .env("LOCALAPPDATA", &dir)
         .arg("--bench")
         .arg(dir.join("0.bmp"))
@@ -104,13 +104,13 @@ fn closing_an_idle_viewer_is_clean() {
     use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, THREAD_ERROR_MODE};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN};
 
-    let path = std::env::temp_dir().join(format!("visor-idle-{}.bmp", std::process::id()));
+    let path = std::env::temp_dir().join(format!("dioptra-idle-{}.bmp", std::process::id()));
     std::fs::write(&path, bmp(1600, 1200)).unwrap();
     // Con los informes de error activos, un fallo al cerrar retiene el proceso más de 2 s.
     // `cargo` los desactiva y el fallo pasaría inadvertido: el código de salida es 0 igualmente.
     // SAFETY: solo cambia un ajuste de este proceso de prueba y sus hijos.
     unsafe { SetErrorMode(THREAD_ERROR_MODE(0)) };
-    let mut child = Command::new(env!("CARGO_BIN_EXE_visor")).env("LOCALAPPDATA", std::env::temp_dir().join("visor-idle-datos")).env("VISOR_INSTANCIA", format!("reposo-{}", std::process::id())).arg(&path).spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dioptra")).env("LOCALAPPDATA", std::env::temp_dir().join("dioptra-idle-datos")).env("DIOPTRA_INSTANCIA", format!("reposo-{}", std::process::id())).arg(&path).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     let hwnd = window_of(child.id()).expect("ventana del visor");
     // SAFETY: solo se escribe a la ventana del proceso creado aquí.
@@ -130,12 +130,12 @@ fn fullscreen_from_maximized_covers_the_screen() {
     use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    let dir = std::env::temp_dir().join(format!("visor-completa-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("dioptra-completa-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.bmp"), bmp(300, 200)).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_visor"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dioptra"))
         .env("LOCALAPPDATA", &dir)
-        .env("VISOR_INSTANCIA", format!("completa-{}", std::process::id()))
+        .env("DIOPTRA_INSTANCIA", format!("completa-{}", std::process::id()))
         .arg(dir.join("a.bmp"))
         .spawn()
         .unwrap();

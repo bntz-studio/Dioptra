@@ -1,6 +1,6 @@
 //! Todos los textos visibles.
 
-pub const APP: &str = "Visor";
+pub const APP: &str = "Dioptra";
 pub const EMPTY: &str = "Arrastra una foto o pulsa Ctrl+O";
 pub const UNSUPPORTED: &str = "No se puede abrir este formato";
 pub const CORRUPT: &str = "No se pudo leer esta foto";
@@ -21,8 +21,8 @@ pub const NOT_DONE: &str = "Windows no pudo completar la acción";
 /// Descripción para Windows.
 pub const ABOUT: &str = "Visor de imágenes minimalista";
 pub const IMAGE: &str = "Imagen";
-pub const INSTALLED: &str = "Visor está instalado.\n\nAhora se abrirá Configuración para que lo elijas como aplicación predeterminada.";
-pub const REMOVED: &str = "Visor se ha desinstalado. Se conservan tus favoritos y rotaciones.";
+pub const INSTALLED: &str = "Dioptra está instalado.\n\nAhora se abrirá Configuración para que lo elijas como aplicación predeterminada.";
+pub const REMOVED: &str = "Dioptra se ha desinstalado. Se conservan tus favoritos y rotaciones.";
 pub const INSTALL_FAILED: &str = "No se pudo completar la instalación";
 pub const REMOVE_FAILED: &str = "No se pudo completar la desinstalación";
 /// Opciones del menú `…`.
