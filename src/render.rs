@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Interface, Result};
 
 use crate::app::Canvas;
+use crate::color::{self, Screen};
 use crate::decode::Picture;
 use crate::overlay::{self, Fonts, Overlay, SECONDARY};
 use crate::text;
@@ -40,12 +41,13 @@ pub struct Renderer {
     size: (u32, u32),
     /// Foto ya copiada a la gráfica. Solo se guarda la visible.
     photo: Option<(Arc<Picture>, ID2D1Bitmap1)>,
+    /// Colores de la pantalla en la que está la ventana.
+    screen: Screen,
     /// Fuentes para una resolución concreta. Se crean al primer uso.
     fonts: Option<(u32, Fonts)>,
 }
 
-fn device() -> Result<ID3D11Device> {
-    let create = |kind: D3D_DRIVER_TYPE| {
+fn create_device(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
         let mut device = None;
         // SAFETY: `device` es una salida válida durante la llamada.
         unsafe {
@@ -62,8 +64,21 @@ fn device() -> Result<ID3D11Device> {
             )
         }
         .map(|()| device.expect("dispositivo creado"))
-    };
-    create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))
+}
+
+fn device() -> Result<ID3D11Device> {
+    create_device(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_device(D3D_DRIVER_TYPE_WARP))
+}
+
+/// Contexto por software y sin ventana.
+#[cfg(test)]
+pub fn offscreen() -> Result<ID2D1DeviceContext> {
+    // SAFETY: creación de objetos sin punteros externos.
+    unsafe {
+        let dxgi: IDXGIDevice = create_device(D3D_DRIVER_TYPE_WARP)?.cast()?;
+        let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        d2d.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+    }
 }
 
 fn bitmap_props(options: D2D1_BITMAP_OPTIONS, alpha: D2D1_ALPHA_MODE) -> D2D1_BITMAP_PROPERTIES1 {
@@ -106,7 +121,7 @@ impl Renderer {
             let d2d = d2d.CreateDevice(&dxgi)?;
             let context = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
-            Ok(Renderer { hwnd, dxgi, gpu, d2d, context, swap, size: (0, 0), photo: None, fonts: None })
+            Ok(Renderer { hwnd, dxgi, gpu, d2d, context, swap, size: (0, 0), photo: None, screen: None, fonts: None })
         }
     }
 
@@ -134,6 +149,13 @@ impl Renderer {
         }
     }
 
+    pub fn set_screen(&mut self, screen: &Screen) {
+        if self.screen != *screen {
+            self.screen = screen.clone();
+            self.photo = None;
+        }
+    }
+
     /// Pide al controlador que devuelva la memoria de una foto grande ya soltada.
     fn trim(&self) {
         // SAFETY: objetos propios, fuera de BeginDraw/EndDraw.
@@ -148,6 +170,7 @@ impl Renderer {
         if !self.prepare()? {
             return Ok(());
         }
+        let mut spare = false;
         let before = self.photo.as_ref().map_or(0, |(p, _)| p.bgra.len());
         match canvas {
             Canvas::Photo(p) if self.photo.as_ref().is_none_or(|(old, _)| !Arc::ptr_eq(old, p)) => {
@@ -156,7 +179,10 @@ impl Renderer {
                 self.photo = None;
                 // SAFETY: `bgra` contiene `h` filas de `w * 4` bytes.
                 let b = unsafe { self.context.CreateBitmap(size, Some(p.bgra.as_ptr().cast()), p.w * 4, &props)? };
-                self.photo = Some((p.clone(), b));
+                let converted = color::convert(&self.context, &b, size, &p.color, &self.screen)?;
+                // La copia sin convertir sobra.
+                spare = converted.is_some() && p.bgra.len() > LARGE;
+                self.photo = Some((p.clone(), converted.unwrap_or(b)));
             }
             Canvas::Photo(_) => {}
             _ => self.photo = None,
@@ -185,7 +211,7 @@ impl Renderer {
             drawn?;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
         }
-        if before > LARGE && self.photo.as_ref().is_none_or(|(p, _)| p.bgra.len() < before) {
+        if spare || before > LARGE && self.photo.as_ref().is_none_or(|(p, _)| p.bgra.len() < before) {
             self.trim();
         }
         Ok(())

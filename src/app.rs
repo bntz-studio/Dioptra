@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::cache::{Cache, Key, wanted};
 use crate::decode::{DecodeError, Detail, Picture};
 use crate::folder::{Folder, same_path};
+use crate::metadata::Info;
 use crate::text;
 use crate::view::View;
 use crate::worker::Done;
@@ -41,6 +42,8 @@ pub enum Command {
     ToggleZoom(Point),
     Pan(Point),
     Fullscreen,
+    /// Muestra u oculta el panel de información.
+    ToggleInfo,
     /// Sale de pantalla completa o cierra.
     Escape,
     Close,
@@ -53,6 +56,8 @@ pub enum Effect {
     Refresh,
     WaitCloud(PathBuf),
     Redraw,
+    /// Hay que leer los datos de esta foto. Responde con `on_info`.
+    Inspect(PathBuf, Arc<Picture>),
     /// Hay que llamar a `tick` en cada fotograma.
     Animate,
     SetFullscreen(bool),
@@ -78,6 +83,12 @@ pub struct App {
     pub canvas: Canvas,
     pub view: View,
     pub fullscreen: bool,
+    /// El panel de información está abierto.
+    pub panel: bool,
+    /// Últimos datos recibidos, que pueden ser de una foto anterior.
+    info: Option<(PathBuf, Info)>,
+    /// Foto cuyos datos ya se pidieron.
+    asked: Option<PathBuf>,
     win: Point,
     zooming: Option<Zooming>,
     /// Clave de la foto que está en el lienzo.
@@ -98,6 +109,9 @@ impl App {
             canvas: Canvas::Empty,
             view: View::fitted((1, 1), (1.0, 1.0)),
             fullscreen: false,
+            panel: false,
+            info: None,
+            asked: None,
             win: (1.0, 1.0),
             zooming: None,
             shown: None,
@@ -136,6 +150,8 @@ impl App {
                 self.canvas = Canvas::Loading;
                 self.shown = None;
                 self.zooming = None;
+                self.asked = None;
+                self.info = None;
                 self.accepted = Some(path.clone());
                 self.opening = Some(path.clone());
                 let key = Key { path: path.clone(), detail: self.fit };
@@ -184,6 +200,12 @@ impl App {
             Command::Fullscreen => {
                 self.fullscreen = !self.fullscreen;
                 vec![Effect::SetFullscreen(self.fullscreen)]
+            }
+            Command::ToggleInfo => {
+                self.panel = !self.panel;
+                let mut effects = vec![Effect::Redraw];
+                effects.extend(self.inspect());
+                effects
             }
             Command::Escape if self.fullscreen => self.run(Command::Fullscreen),
             Command::Escape | Command::Close => vec![Effect::Quit],
@@ -287,6 +309,7 @@ impl App {
                 self.place(key, p);
                 effects.extend(self.request());
                 effects.push(Effect::Redraw);
+                effects.extend(self.inspect());
                 return effects;
             }
             None if cloud => {
@@ -324,6 +347,35 @@ impl App {
         vec![Effect::SetWanted(keys)]
     }
 
+    /// Pide los datos de la foto visible si el panel los necesita.
+    fn inspect(&mut self) -> Option<Effect> {
+        let (Canvas::Photo(p), Some(k), true) = (&self.canvas, &self.shown, self.panel) else { return None };
+        if self.asked.as_ref() == Some(&k.path) {
+            return None;
+        }
+        self.asked = Some(k.path.clone());
+        Some(Effect::Inspect(k.path.clone(), p.clone()))
+    }
+
+    pub fn on_info(&mut self, path: PathBuf, info: Info) -> Vec<Effect> {
+        if self.asked.as_ref() != Some(&path) {
+            return Vec::new();
+        }
+        self.info = Some((path, info));
+        if self.info().is_some() { vec![Effect::Redraw] } else { Vec::new() }
+    }
+
+    /// Los últimos datos, aunque sean de otra foto: dan el tamaño del panel mientras llegan los nuevos.
+    pub fn last_info(&self) -> Option<&Info> {
+        self.info.as_ref().map(|(_, i)| i)
+    }
+
+    /// Datos de la foto visible, si ya llegaron.
+    pub fn info(&self) -> Option<&Info> {
+        let shown = &self.shown.as_ref()?.path;
+        self.info.as_ref().filter(|(p, _)| p == shown).map(|(_, i)| i)
+    }
+
     pub fn on_done(&mut self, done: Done) -> Vec<Effect> {
         let current = self.current_path().is_some_and(|p| same_path(p, &done.key.path));
         match done.result {
@@ -344,7 +396,9 @@ impl App {
                     return Vec::new();
                 }
                 self.place(done.key, pic);
-                vec![Effect::Redraw]
+                let mut effects = vec![Effect::Redraw];
+                effects.extend(self.inspect());
+                effects
             }
             // Si la foto ya se ve, un fallo al cargar la versión completa no la quita.
             Err(_) if !current || self.shown.is_some() => Vec::new(),
@@ -702,6 +756,50 @@ mod tests {
         assert!(a.fullscreen);
         assert_eq!(a.run(Command::Escape), [Effect::SetFullscreen(false)]);
         assert_eq!(a.run(Command::Escape), [Effect::Quit]);
+    }
+
+    fn info() -> Info {
+        crate::metadata::inspect(std::path::Path::new(""), &pic(1))
+    }
+    fn inspected(e: &[Effect]) -> Option<PathBuf> {
+        e.iter().find_map(|x| if let Effect::Inspect(p, _) = x { Some(p.clone()) } else { None })
+    }
+
+    #[test]
+    fn info_is_read_only_with_the_panel_open() {
+        let mut a = app(5, &[]);
+        assert_eq!(inspected(&a.on_done(done(5))), None);
+        assert_eq!(inspected(&a.run(Command::ToggleInfo)), Some(path(5)));
+        a.run(Command::Next);
+        let e = a.on_done(done(6));
+        assert_eq!(inspected(&e), Some(path(6)));
+        assert_eq!(e[0], Effect::Redraw, "la foto se muestra antes de leer sus datos");
+        a.run(Command::ToggleInfo);
+        a.run(Command::Next);
+        assert_eq!(inspected(&a.on_done(done(7))), None);
+    }
+
+    #[test]
+    fn info_of_a_previous_photo_is_discarded() {
+        let mut a = app(5, &[]);
+        a.on_done(done(5));
+        a.run(Command::ToggleInfo);
+        a.run(Command::Next);
+        a.on_done(done(6));
+        assert!(a.on_info(path(5), info()).is_empty());
+        assert!(a.info().is_none());
+        assert_eq!(a.on_info(path(6), info()), [Effect::Redraw]);
+        assert!(a.info().is_some());
+        a.run(Command::Next);
+        assert!(a.info().is_none(), "no se muestran datos de otra foto");
+    }
+
+    #[test]
+    fn full_size_does_not_read_info_again() {
+        let mut a = zoomable();
+        assert!(inspected(&a.run(Command::ToggleInfo)).is_some());
+        a.run(Command::ZoomTo(1.0));
+        assert_eq!(inspected(&a.on_done(Done { key: full_key(3), result: Ok(photo(6000, 6000)) })), None);
     }
 
     #[test]

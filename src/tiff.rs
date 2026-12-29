@@ -21,6 +21,7 @@ pub struct RawInfo {
     pub preview: Option<Preview>,
     pub orientation: u16,
     pub sensor_long_side: u32,
+    pub adobe_rgb: bool,
 }
 
 struct Source<'a, R> {
@@ -109,9 +110,10 @@ pub fn inspect<R: Read + Seek>(r: &mut R) -> io::Result<RawInfo> {
         b"MM" => false,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
-    let mut info = RawInfo { preview: None, orientation: 1, sensor_long_side: 0 };
+    let mut info = RawInfo { preview: None, orientation: 1, sensor_long_side: 0, adobe_rgb: false };
     let mut pending = vec![s.u32(&head[4..]) as u64];
     let mut seen = HashSet::new();
+    let mut interop = None;
     while let Some(at) = pending.pop() {
         if at == 0 || seen.len() >= MAX_IFDS || !seen.insert(at) {
             continue;
@@ -124,7 +126,11 @@ pub fn inspect<R: Read + Seek>(r: &mut R) -> io::Result<RawInfo> {
         let (mut strips, mut lengths, mut jpeg_at, mut jpeg_len) = (Vec::new(), Vec::new(), None, None);
         for entry in body.chunks_exact(12) {
             let tag = s.u16(entry);
-            if !matches!(tag, 256 | 257 | 273 | 274 | 279 | 330 | 513 | 514) {
+            // Índice de interoperabilidad: Adobe RGB.
+            if tag == 1 && interop == Some(at) && entry[8..].starts_with(b"R03") {
+                info.adobe_rgb = true;
+            }
+            if !matches!(tag, 256 | 257 | 273 | 274 | 279 | 330 | 513 | 514 | 0x8769 | 0xA001 | 0xA005) {
                 continue;
             }
             let v = s.values(entry);
@@ -136,6 +142,12 @@ pub fn inspect<R: Read + Seek>(r: &mut R) -> io::Result<RawInfo> {
                 274 if seen.len() == 1 && (1..=8).contains(&first) => info.orientation = first as u16,
                 279 => lengths = v,
                 330 => pending.extend(v.iter().map(|o| *o as u64)),
+                0x8769 => pending.push(first as u64),
+                0xA001 if first == 2 => info.adobe_rgb = true,
+                0xA005 => {
+                    interop = Some(first as u64);
+                    pending.push(first as u64);
+                }
                 513 => jpeg_at = Some(first as u64),
                 514 => jpeg_len = Some(first as u64),
                 _ => {}

@@ -10,3 +10,5 @@ pub mod window;
 pub mod view;
 pub mod ui;
 pub mod overlay;
+pub mod color;
+pub mod metadata;

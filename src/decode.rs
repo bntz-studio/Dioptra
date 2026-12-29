@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::core::Interface;
 
-use crate::tiff;
+use crate::{metadata, tiff};
 
 /// Límite de píxeles en memoria (unos 480 MB).
 const MAX_PIXELS: u64 = 120_000_000;
@@ -29,7 +29,7 @@ pub enum ColorSource {
 }
 
 /// Píxeles premultiplicados. `full_*` es el tamaño original, ya orientado.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Picture {
     pub w: u32,
     pub h: u32,
@@ -115,13 +115,15 @@ fn orient(src: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32)
     (out, dw as u32, dh as u32)
 }
 
-fn exif_orientation(bytes: &[u8]) -> u16 {
-    exif::Reader::new()
-        .read_from_container(&mut Cursor::new(bytes))
-        .ok()
-        .and_then(|e| e.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?.value.get_uint(0))
+/// Orientación y si el EXIF indica Adobe RGB.
+fn exif_hints(bytes: &[u8]) -> (u16, bool) {
+    let Ok(e) = exif::Reader::new().read_from_container(&mut Cursor::new(bytes)) else { return (1, false) };
+    let orientation = e
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
         .filter(|o| (1..=8).contains(o))
-        .unwrap_or(1) as u16
+        .unwrap_or(1) as u16;
+    (orientation, metadata::is_adobe(&e))
 }
 
 unsafe fn color_of(f: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> windows::core::Result<ColorSource> {
@@ -141,10 +143,11 @@ unsafe fn color_of(f: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> win
             let kind = c.GetType()?;
             if kind == WICColorContextProfile {
                 let mut len = 0;
-                c.GetProfileBytes(&mut [], &mut len)?;
+                // Preguntar el tamaño devuelve "búfer insuficiente", pero lo deja en `len`.
+                let _ = c.GetProfileBytes(&mut [], &mut len);
                 let mut data = vec![0; len as usize];
                 c.GetProfileBytes(&mut data, &mut len)?;
-                return Ok(ColorSource::Icc(data.into()));
+                return Ok(if metadata::is_rgb(&data) { ColorSource::Icc(data.into()) } else { ColorSource::Srgb });
             }
             if kind == WICColorContextExifColorSpace && c.GetExifColorSpace()? == 2 {
                 color = ColorSource::AdobeRgb;
@@ -212,6 +215,9 @@ fn decode_from<R: Read + Seek>(mut r: R, ext: &str, detail: Detail, max_side: u3
         r.seek(SeekFrom::Start(p.offset)).map_err(io)?;
         r.read_exact(&mut bytes).map_err(io)?;
         let mut pic = wic(&bytes, info.orientation, detail, max_side)?;
+        if info.adobe_rgb && pic.color == ColorSource::Srgb {
+            pic.color = ColorSource::AdobeRgb;
+        }
         pic.reduced = p.width.max(p.height) as u64 * 5 < info.sensor_long_side as u64 * 4;
         return Ok(pic);
     }
@@ -219,11 +225,20 @@ fn decode_from<R: Read + Seek>(mut r: R, ext: &str, detail: Detail, max_side: u3
     r.seek(SeekFrom::Start(0)).map_err(io)?;
     r.read_to_end(&mut bytes).map_err(io)?;
     // Los códecs HEIF, AVIF y RAW de Windows ya entregan la imagen orientada.
-    let orientation = match ext.as_str() {
-        "jpg" | "jpeg" | "tif" | "tiff" | "png" | "webp" => exif_orientation(&bytes),
-        _ => 1,
+    let (orientation, adobe) = match ext.as_str() {
+        "jpg" | "jpeg" | "tif" | "tiff" | "png" | "webp" => exif_hints(&bytes),
+        _ => (1, false),
     };
-    wic(&bytes, orientation, detail, max_side)
+    let mut pic = wic(&bytes, orientation, detail, max_side)?;
+    if adobe && pic.color == ColorSource::Srgb {
+        pic.color = ColorSource::AdobeRgb;
+    }
+    if matches!(ext.as_str(), "heic" | "heif" | "avif")
+        && let Some(icc) = metadata::heif_profile(&bytes).filter(|p| metadata::is_rgb(p))
+    {
+        pic.color = ColorSource::Icc(icc.into());
+    }
+    Ok(pic)
 }
 
 pub fn decode(path: &Path, detail: Detail, max_side: u32) -> Result<Picture, DecodeError> {
@@ -419,6 +434,62 @@ mod tests {
     fn small_preview_is_reduced() {
         let j = encode(&GUID_ContainerFormatJpeg, 1024, 683, |_, _| RED);
         assert!(go(raw(&j, 1, 6096), "dng", FIT, 16384).unwrap().reduced);
+    }
+
+    /// JPEG cuyo EXIF solo indica el índice de interoperabilidad `R03`.
+    fn adobe_jpeg() -> Vec<u8> {
+        let jpeg = encode(&GUID_ContainerFormatJpeg, 16, 16, |_, _| RED);
+        let mut t = Tiff::new(true);
+        let interop = t.ifd(&[(1, &[u32::from_le_bytes(*b"R03\0")])], 0);
+        let exif = t.ifd(&[(0xA005, &[interop])], 0);
+        let main = t.ifd(&[(0x8769, &[exif])], 0);
+        let mut tiff = t.finish(main);
+        // El índice es texto, no un número.
+        tiff[interop as usize + 4] = 2;
+        tiff[interop as usize + 6] = 4;
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend((tiff.len() as u16 + 8).to_be_bytes());
+        out.extend(b"Exif\0\0");
+        out.extend(tiff);
+        out.extend(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn adobe_rgb_without_icc() {
+        assert_eq!(go(adobe_jpeg(), "jpg", FIT, 16384).unwrap().color, ColorSource::AdobeRgb);
+        let plain = encode(&GUID_ContainerFormatJpeg, 16, 16, |_, _| RED);
+        assert_eq!(go(plain, "jpg", FIT, 16384).unwrap().color, ColorSource::Srgb);
+    }
+
+    #[test]
+    fn embedded_profile_is_used() {
+        let jpeg = encode(&GUID_ContainerFormatJpeg, 16, 16, |_, _| RED);
+        let with = |icc: &[u8]| {
+            let mut out = vec![0xFF, 0xD8, 0xFF, 0xE2];
+            out.extend((icc.len() as u16 + 16).to_be_bytes());
+            out.extend(b"ICC_PROFILE\0\x01\x01");
+            out.extend(icc);
+            out.extend(&jpeg[2..]);
+            go(out, "jpg", FIT, 16384).unwrap().color
+        };
+        let rgb = metadata::sample::profile(b"RGB ", b"");
+        assert_eq!(with(&rgb), ColorSource::Icc(rgb.into()));
+        assert_eq!(with(&metadata::sample::profile(b"CMYK", b"")), ColorSource::Srgb);
+    }
+
+    /// La vista previa de un RAW no lleva EXIF: el espacio de color está en el propio RAW.
+    #[test]
+    fn raw_color_space_comes_from_the_raw() {
+        let jpeg = encode(&GUID_ContainerFormatJpeg, 32, 16, |_, _| RED);
+        for by_index in [true, false] {
+            let mut t = Tiff::new(true);
+            let at = t.blob(&jpeg);
+            let interop = t.ifd(&[(1, &[u32::from_le_bytes(*b"R03\0")])], 0);
+            let exif = if by_index { t.ifd(&[(0xA005, &[interop])], 0) } else { t.ifd(&[(0xA001, &[2])], 0) };
+            let main = t.ifd(&[(273, &[at]), (279, &[jpeg.len() as u32]), (0x8769, &[exif])], 0);
+            assert_eq!(go(t.finish(main), "cr2", FIT, 16384).unwrap().color, ColorSource::AdobeRgb, "{by_index}");
+        }
     }
 
     #[test]

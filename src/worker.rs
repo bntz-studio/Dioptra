@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+
 use crate::cache::Key;
 use crate::decode::{DecodeError, Picture, decode};
 
@@ -16,15 +18,16 @@ pub struct Done {
 type Notify = Arc<dyn Fn(Done) + Send + Sync>;
 type Decoder = Arc<dyn Fn(&Key) -> Result<Picture, DecodeError> + Send + Sync>;
 
-#[derive(Default)]
-struct State {
-    pending: Vec<Key>,
-    running: Vec<Key>,
+struct State<K> {
+    pending: Vec<K>,
+    running: Vec<K>,
     quit: bool,
 }
 
-pub struct Pool {
-    shared: Arc<(Mutex<State>, Condvar)>,
+type Shared<K> = Arc<(Mutex<State<K>>, Condvar)>;
+
+pub struct Pool<K = Key> {
+    shared: Shared<K>,
 }
 
 impl Pool {
@@ -33,30 +36,56 @@ impl Pool {
     }
 
     pub fn with_decoder(threads: usize, notify: Notify, decoder: Decoder) -> Pool {
-        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        Pool::start(
+            threads,
+            false,
+            move |k| decoder(k).map(Arc::new),
+            move |key, r| notify(Done { key, result: r.unwrap_or(Err(DecodeError::Corrupt)) }),
+        )
+    }
+}
+
+impl<K: Clone + PartialEq + Send + 'static> Pool<K> {
+    /// `background`: cede el procesador a los hilos que cargan fotos.
+    /// `notify` recibe `None` si el trabajo falló de forma inesperada.
+    pub fn start<T: 'static>(
+        threads: usize,
+        background: bool,
+        work: impl Fn(&K) -> T + Send + Sync + 'static,
+        notify: impl Fn(K, Option<T>) + Send + Sync + 'static,
+    ) -> Pool<K> {
+        let state = State { pending: Vec::new(), running: Vec::new(), quit: false };
+        let shared = Arc::new((Mutex::new(state), Condvar::new()));
+        let job = Arc::new((work, notify));
         for _ in 0..threads {
-            let (shared, notify, decoder) = (shared.clone(), notify.clone(), decoder.clone());
-            std::thread::spawn(move || run(&shared, &notify, &decoder));
+            let (shared, job) = (shared.clone(), job.clone());
+            std::thread::spawn(move || {
+                if background {
+                    // SAFETY: cambia solo la prioridad de este hilo.
+                    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                }
+                run(&shared, &job.0, &job.1)
+            });
         }
         Pool { shared }
     }
 
     /// Reemplaza todo lo pendiente. Lo que ya está en marcha termina.
-    pub fn set_wanted(&self, keys: Vec<Key>) {
+    pub fn set_wanted(&self, keys: Vec<K>) {
         let mut s = self.shared.0.lock().unwrap();
         s.pending = keys.into_iter().filter(|k| !s.running.contains(k)).collect();
         self.shared.1.notify_all();
     }
 }
 
-impl Drop for Pool {
+impl<K> Drop for Pool<K> {
     fn drop(&mut self) {
         self.shared.0.lock().unwrap().quit = true;
         self.shared.1.notify_all();
     }
 }
 
-fn run(shared: &(Mutex<State>, Condvar), notify: &Notify, decoder: &Decoder) {
+fn run<K: Clone + PartialEq, T>(shared: &Shared<K>, work: &impl Fn(&K) -> T, notify: &impl Fn(K, Option<T>)) {
     loop {
         let key = {
             let mut s = shared.1.wait_while(shared.0.lock().unwrap(), |s| s.pending.is_empty() && !s.quit).unwrap();
@@ -68,10 +97,9 @@ fn run(shared: &(Mutex<State>, Condvar), notify: &Notify, decoder: &Decoder) {
             key
         };
         // Un fallo inesperado en un archivo no debe dejar el visor sin hilos.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder(&key)));
-        let result = result.unwrap_or(Err(DecodeError::Corrupt)).map(Arc::new);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&key)));
         shared.0.lock().unwrap().running.retain(|k| *k != key);
-        notify(Done { key, result });
+        notify(key, result.ok());
     }
 }
 

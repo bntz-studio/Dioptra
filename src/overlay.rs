@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{HSTRING, Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::metadata::Histogram;
 use crate::ui::{Control, Hit, Layout, Rect, ZOOM_LEVELS};
 
 /// Todo lo que hace falta para dibujar un fotograma de los controles.
@@ -25,6 +26,9 @@ pub struct Overlay {
     pub level: Option<usize>,
     pub maximized: bool,
     pub fullscreen: bool,
+    /// Etiquetas y valores del panel de información.
+    pub rows: Vec<(&'static str, String)>,
+    pub histogram: Option<Histogram>,
 }
 
 const fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
@@ -41,6 +45,10 @@ const HOVER: D2D1_COLOR_F = color(0xFFFFFF, 0.10);
 const CLOSE_HOVER: D2D1_COLOR_F = color(0xC42B1C, 1.0);
 const ACTIVE: D2D1_COLOR_F = color(0xF3F3F3, 1.0);
 pub const SECONDARY: D2D1_COLOR_F = color(0x9E9E9E, 1.0);
+const RED: D2D1_COLOR_F = color(0xE5484D, 0.42);
+const GREEN: D2D1_COLOR_F = color(0x46A758, 0.42);
+const BLUE: D2D1_COLOR_F = color(0x3E82F7, 0.42);
+const LUMA: D2D1_COLOR_F = color(0xF3F3F3, 0.6);
 const BLUR: f32 = 16.0;
 
 pub struct Fonts {
@@ -106,6 +114,7 @@ fn strokes(c: Control, o: &Overlay) -> &'static [&'static [(f32, f32)]] {
             &[(13.5, 10.0), (13.5, 13.5), (10.0, 13.5)],
             &[(6.0, 13.5), (2.5, 13.5), (2.5, 10.0)],
         ],
+        Control::Info => &[&[(8.0, 7.0), (8.0, 11.5)], &[(8.0, 4.5), (8.0, 4.6)]],
         Control::ZoomMenu => &[],
     }
 }
@@ -149,11 +158,15 @@ impl Painter<'_> {
     }
 
     unsafe fn text(&self, s: &str, r: Rect, c: &D2D1_COLOR_F) {
+        unsafe { self.text_in(&self.fonts.small, s, r, c) };
+    }
+
+    unsafe fn text_in(&self, font: &IDWriteTextFormat, s: &str, r: Rect, c: &D2D1_COLOR_F) {
         let s: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             self.ctx.DrawText(
                 &s,
-                &self.fonts.small,
+                font,
                 &rectf(r),
                 self.with(c),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -207,6 +220,90 @@ impl Painter<'_> {
                     self.ctx.DrawLine(point(s[0]), point(s[1]), brush, 1.2 * o.scale, &self.round);
                 }
             }
+            if c == Control::Info {
+                let r = size * 0.42;
+                let circle = D2D1_ELLIPSE { point: point((8.0, 8.0)), radiusX: r, radiusY: r };
+                self.ctx.DrawEllipse(&circle, brush, 1.2 * o.scale, None);
+            }
+        }
+    }
+}
+
+impl Painter<'_> {
+    /// Superficie translúcida con desenfoque y borde.
+    unsafe fn surface(&self, r: Rect, radius: f32, blurred: &ID2D1Image) -> Result<()> {
+        let ctx = self.ctx;
+        unsafe {
+            let shape = ctx.GetFactory()?.CreateRoundedRectangleGeometry(&rounded(r, radius))?.cast()?;
+            push_layer(ctx, r, Some(shape), 1.0);
+            let at = Vector2 { x: r.x, y: r.y };
+            ctx.DrawImage(blurred, Some(&at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            ctx.FillRectangle(&rectf(r), self.with(&SURFACE));
+            ctx.PopLayer();
+            if radius > 0.0 {
+                let line = self.o.scale.round().max(1.0);
+                let half = line / 2.0;
+                let inner = Rect { x: r.x + half, y: r.y + half, w: r.w - line, h: r.h - line };
+                ctx.DrawRoundedRectangle(&rounded(inner, radius - half), self.with(&BORDER), line, None);
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn histogram(&self, h: &Histogram, r: Rect) -> Result<()> {
+        // Los extremos quemados no deben aplastar el resto de la curva.
+        let peak = [&h.r, &h.g, &h.b].iter().flat_map(|c| &c[1..255]).max().copied().unwrap_or(0).max(1) as f32;
+        let curve = |c: &[u32; 256], closed: bool| unsafe {
+            let shape = self.ctx.GetFactory()?.CreatePathGeometry()?;
+            let sink = shape.Open()?;
+            let bottom = r.y + r.h;
+            let points: Vec<Vector2> = c
+                .iter()
+                .enumerate()
+                .map(|(i, v)| Vector2 {
+                    x: r.x + r.w * i as f32 / 255.0,
+                    y: bottom - r.h * (*v as f32 / peak).min(1.0),
+                })
+                .collect();
+            if closed {
+                sink.BeginFigure(Vector2 { x: r.x, y: bottom }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&points);
+                sink.AddLines(&[Vector2 { x: r.x + r.w, y: bottom }]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            } else {
+                sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLines(&points[1..]);
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            sink.Close()?;
+            Result::Ok(shape)
+        };
+        unsafe {
+            // Donde coinciden los tres canales el color tiende a gris.
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+            let filled = [(&h.r, RED), (&h.g, GREEN), (&h.b, BLUE)]
+                .into_iter()
+                .try_for_each(|(c, tint)| {
+                    self.ctx.FillGeometry(&curve(c, true)?, self.with(&tint), None);
+                    Result::Ok(())
+                });
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            filled?;
+            self.ctx.DrawGeometry(&curve(&h.luma, false)?, self.with(&LUMA), self.o.scale, None);
+        }
+        Ok(())
+    }
+
+    unsafe fn info(&self) -> Result<()> {
+        let Some(p) = &self.o.layout.panel else { return Ok(()) };
+        let label = (76.0 * self.o.scale).round();
+        unsafe {
+            for (r, (name, value)) in p.rows.iter().zip(&self.o.rows) {
+                self.text_in(&self.fonts.title, name, Rect { w: label, ..*r }, &SECONDARY);
+                let value_at = Rect { x: r.x + label, w: r.w - label, ..*r };
+                self.text_in(&self.fonts.title, value, value_at, &ACTIVE);
+            }
+            self.o.histogram.as_ref().map_or(Ok(()), |h| self.histogram(h, p.histogram))
         }
     }
 }
@@ -227,6 +324,13 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts) -> Result<()> 
     if let Some((r, _)) = &l.menu {
         panels.push((*r, 8.0 * o.scale));
     }
+    if o.opacity == 0.0 {
+        panels.clear();
+    }
+    // Lo que el usuario abrió no se desvanece con los controles.
+    let fixed = l.panel.as_ref().map(|p| (p.rect, 10.0 * o.scale));
+    let chrome = panels.len();
+    panels.extend(fixed);
     // SAFETY: todos los objetos pertenecen al mismo dispositivo y viven durante la llamada.
     unsafe {
         let factory = ctx.GetFactory()?;
@@ -277,27 +381,23 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts) -> Result<()> 
             fonts,
             o,
         };
-        let shapes: Vec<_> = panels
-            .iter()
-            .map(|(r, radius)| factory.CreateRoundedRectangleGeometry(&rounded(*r, *radius))?.cast())
-            .collect::<Result<_>>()?;
+        for ((r, radius), image) in panels.iter().zip(&blurred).skip(chrome) {
+            p.surface(*r, *radius, image)?;
+        }
+        p.info()?;
+        if chrome == 0 {
+            return Ok(());
+        }
 
         let everything = Rect { x: 0.0, y: 0.0, w: l.titlebar.w, h: 1e6 };
         push_layer(ctx, everything, None, o.opacity);
-        for (((r, radius), image), shape) in panels.iter().zip(&blurred).zip(shapes) {
-            push_layer(ctx, *r, Some(shape), 1.0);
-            let at = Vector2 { x: r.x, y: r.y };
-            ctx.DrawImage(image, Some(&at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            ctx.FillRectangle(&rectf(*r), p.with(&SURFACE));
-            ctx.PopLayer();
-            if *radius > 0.0 {
-                let line = o.scale.round().max(1.0);
-                let half = line / 2.0;
-                let inner = Rect { x: r.x + half, y: r.y + half, w: r.w - line, h: r.h - line };
-                ctx.DrawRoundedRectangle(&rounded(inner, radius - half), p.with(&BORDER), line, None);
-            }
-        }
-        let title = p.title();
+        // La capa se cierra aunque algo falle.
+        let surfaces = panels
+            .iter()
+            .zip(&blurred)
+            .take(chrome)
+            .try_for_each(|((r, radius), image)| p.surface(*r, *radius, image));
+        let title = surfaces.and_then(|()| p.title());
         for (c, r) in &l.items {
             p.control(*c, *r);
         }

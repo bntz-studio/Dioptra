@@ -25,8 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result, w};
 
 use crate::app::{App, Canvas, Command, Effect, Point};
-use crate::decode::Detail;
+use crate::color::{self, Screen};
+use crate::decode::{Detail, Picture};
 use crate::folder::Folder;
+use crate::metadata::{self, Info};
 use crate::overlay::Overlay;
 use crate::render::{Renderer, is_lost};
 use crate::text;
@@ -40,6 +42,8 @@ const TIMER_BENCH: usize = 2;
 const TIMER_UI: usize = 3;
 const CLOUD_WAIT_MS: u32 = 500;
 const BENCH_STEPS: usize = 10;
+/// Datos del panel mientras no se sabe cuántos tiene la foto.
+const ALL_ROWS: usize = 7;
 const MIN_SIZE: (i32, i32) = (480, 360);
 const WHEEL_FACTOR: f32 = 1.2;
 /// Bit de WM_KEYDOWN: la tecla ya estaba pulsada.
@@ -49,6 +53,20 @@ enum Event {
     Done(Done),
     Listed(PathBuf, io::Result<Folder>),
     Refreshed(Folder),
+    Info(PathBuf, Info),
+    Screen(Screen),
+}
+
+#[derive(Clone)]
+struct InfoJob {
+    path: PathBuf,
+    pic: Arc<Picture>,
+}
+
+impl PartialEq for InfoJob {
+    fn eq(&self, o: &InfoJob) -> bool {
+        self.path == o.path && Arc::ptr_eq(&self.pic, &o.pic)
+    }
 }
 
 /// Entrega resultados de otros hilos a la ventana.
@@ -79,6 +97,9 @@ struct Bench {
 struct Viewer {
     app: App,
     pool: Pool,
+    info: Pool<InfoJob>,
+    screen: Screen,
+    monitor: HMONITOR,
     mail: Mailbox,
     inbox: Receiver<Event>,
     renderer: Option<Renderer>,
@@ -113,7 +134,11 @@ impl Viewer {
         if !photo {
             l.dock = Default::default();
             l.separators.clear();
-        } else if self.ui.menu_open {
+        }
+        if self.app.panel && matches!(self.app.canvas, Canvas::Photo(_) | Canvas::Loading) {
+            l.add_panel(self.app.last_info().map_or(ALL_ROWS, |i| ui::info_rows(i).len()), scale);
+        }
+        if photo && self.ui.menu_open {
             l.add_menu(ZOOM_LEVELS.len(), scale);
         }
         l
@@ -146,6 +171,8 @@ impl Viewer {
             level,
             maximized,
             fullscreen: app.fullscreen,
+            rows: app.info().map(ui::info_rows).unwrap_or_default(),
+            histogram: app.info().map(|i| i.histogram.clone()),
         }
     }
 }
@@ -189,6 +216,7 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
                 // SAFETY: temporizador de una ventana propia.
                 unsafe { SetTimer(Some(hwnd), TIMER_CLOUD, CLOUD_WAIT_MS, None) };
             }
+            Effect::Inspect(path, pic) => drop(with(hwnd, |v| v.info.set_wanted(vec![InfoJob { path, pic }]))),
             Effect::Animate => invalidate(hwnd),
             Effect::SetFullscreen(on) => set_fullscreen(hwnd, on),
             Effect::Redraw => {
@@ -351,6 +379,7 @@ fn release(hwnd: HWND, p: Point) {
             Control::ZoomOut => Command::ZoomOut,
             Control::ZoomIn => Command::ZoomIn,
             Control::Fullscreen => Command::Fullscreen,
+            Control::Info => Command::ToggleInfo,
         },
     };
     send(hwnd, command);
@@ -365,7 +394,7 @@ fn paint(hwnd: HWND) {
     with(hwnd, |v| {
         let opacity = v.ui.opacity(now);
         let first = !v.started && matches!(v.app.canvas, Canvas::Loading | Canvas::Photo(_));
-        let overlay = (opacity > 0.0 && !first).then(|| v.overlay(win, s, maximized, opacity));
+        let overlay = ((opacity > 0.0 || v.app.panel) && !first).then(|| v.overlay(win, s, maximized, opacity));
         animating |= opacity > 0.0 && opacity < 1.0;
         if matches!(v.app.canvas, Canvas::Photo(_) | Canvas::Message(_)) && !v.started {
             v.started = true;
@@ -380,6 +409,7 @@ fn paint(hwnd: HWND) {
                 v.renderer = Renderer::new(hwnd).ok();
             }
             let Some(r) = v.renderer.as_mut() else { return };
+            r.set_screen(&v.screen);
             match r.draw(&v.app.canvas, &v.app.view, overlay.as_ref()) {
                 Err(e) if is_lost(&e) => v.renderer = None,
                 _ => break,
@@ -398,6 +428,33 @@ fn paint(hwnd: HWND) {
     // `Present` espera a la pantalla, así que esto avanza un fotograma cada vez.
     if animating {
         invalidate(hwnd);
+    }
+}
+
+fn device_name(monitor: HMONITOR) -> String {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `cbSize` indica que se pasa la estructura ampliada.
+    let _ = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) };
+    let end = info.szDevice.iter().position(|c| *c == 0).unwrap_or(info.szDevice.len());
+    String::from_utf16_lossy(&info.szDevice[..end])
+}
+
+/// Lee en otro hilo los colores de una pantalla.
+fn read_screen(monitor: HMONITOR, mail: Mailbox) {
+    let device = device_name(monitor);
+    std::thread::spawn(move || mail.send(Event::Screen(color::monitor_profile(&device))));
+}
+
+fn check_screen(hwnd: HWND, force: bool) {
+    // SAFETY: consulta sin efectos.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mail = with(hwnd, |v| {
+        let changed = std::mem::replace(&mut v.monitor, monitor) != monitor;
+        (changed || force).then(|| v.mail.clone())
+    });
+    if let Some(Some(mail)) = mail {
+        read_screen(monitor, mail);
     }
 }
 
@@ -458,6 +515,16 @@ fn drain(hwnd: HWND) {
             }
             Event::Listed(p, r) => send(hwnd, Command::Listed(p, r)),
             Event::Refreshed(f) => send(hwnd, Command::Refreshed(f)),
+            Event::Info(p, i) => {
+                if let Some(effects) = with(hwnd, |v| v.app.on_info(p, i)) {
+                    perform(hwnd, effects);
+                }
+            }
+            Event::Screen(s) => {
+                if with(hwnd, |v| std::mem::replace(&mut v.screen, s.clone()) != s) == Some(true) {
+                    invalidate(hwnd);
+                }
+            }
         }
     }
 }
@@ -702,6 +769,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                     VK_F | VK_F11 if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Fullscreen),
+                    VK_I if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleInfo),
                     VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
                     _ => {}
                 }
@@ -719,6 +787,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 return LRESULT(0);
             }
+            WM_MOVE => check_screen(hwnd, false),
+            WM_DISPLAYCHANGE => check_screen(hwnd, true),
             WM_DPICHANGED => {
                 let r = *(lp.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -751,13 +821,22 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &mut info);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+        let _ = GetMonitorInfoW(monitor, &mut info);
         let (screen, work) = (info.rcMonitor, info.rcWork);
 
         let fit =
             Detail::Fit { w: (screen.right - screen.left).max(1) as u32, h: (screen.bottom - screen.top).max(1) as u32 };
         let to = mail.clone();
         let pool = Pool::new(2, Arc::new(move |d| to.send(Event::Done(d))));
+        read_screen(monitor, mail.clone());
+        let to = mail.clone();
+        let info = Pool::start(
+            1,
+            true,
+            |j: &InfoJob| metadata::inspect(&j.path, &j.pic),
+            move |j, r| r.into_iter().for_each(|i| to.send(Event::Info(j.path.clone(), i))),
+        );
         let mut app = App::new(fit);
         // La foto se empieza a decodificar antes de crear la ventana.
         let mut start = Vec::new();
@@ -799,7 +878,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         )?;
         let bench = bench.then(Bench::default);
         let mail_hwnd = mail.hwnd.clone();
-        let viewer = Box::new(RefCell::new(Viewer { app, pool, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
+        let viewer = Box::new(RefCell::new(Viewer { app, pool, info, screen: None, monitor, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *viewer as isize);
         mail_hwnd.store(hwnd.0 as isize, Ordering::Release);
 

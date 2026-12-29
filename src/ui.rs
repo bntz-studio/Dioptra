@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::app::{Command, Point};
+use crate::metadata::Info;
 use crate::text;
 
 const IDLE: Duration = Duration::from_secs(3);
@@ -36,6 +37,7 @@ pub enum Control {
     ZoomMenu,
     ZoomIn,
     Fullscreen,
+    Info,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +55,15 @@ pub struct Layout {
     /// Líneas verticales entre grupos de la barra inferior.
     pub separators: Vec<Rect>,
     pub menu: Option<(Rect, Vec<Rect>)>,
+    pub panel: Option<Panel>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Panel {
+    pub rect: Rect,
+    pub histogram: Rect,
+    /// Una línea por dato; en ventanas pequeñas caben menos.
+    pub rows: Vec<Rect>,
 }
 
 pub const ZOOM_LEVELS: [(&str, Option<f32>); 5] =
@@ -82,6 +93,7 @@ pub fn layout(win: Point, scale: f32) -> Layout {
         Some((Control::ZoomMenu, 64.0)),
         Some((Control::ZoomIn, 36.0)),
         None,
+        Some((Control::Info, 36.0)),
         Some((Control::Fullscreen, 36.0)),
     ];
     let (pad, gap) = (px(4.0), px(9.0));
@@ -110,7 +122,7 @@ pub fn layout(win: Point, scale: f32) -> Layout {
     if counter.x + counter.w + px(8.0) > dock.x {
         counter.y = dock.y - size.1 - px(8.0);
     }
-    Layout { items, titlebar, counter, dock, separators, menu: None }
+    Layout { items, titlebar, counter, dock, separators, menu: None, panel: None }
 }
 
 impl Layout {
@@ -126,6 +138,23 @@ impl Layout {
         self.menu = Some((panel, rows.collect()));
     }
 
+    /// Añade el panel de información arriba a la derecha y aparta la flecha.
+    pub fn add_panel(&mut self, count: usize, scale: f32) {
+        let px = |v: f32| (v * scale).round();
+        let (w, pad, row, chart) = (px(280.0), px(14.0), px(22.0), px(72.0));
+        let (x, y) = (self.titlebar.w - px(16.0) - w, self.titlebar.h + px(8.0));
+        let bottom = self.dock.y.min(self.counter.y) - px(8.0);
+        let first = y + pad + chart + px(10.0);
+        let count = count.min(((bottom - pad - first) / row).max(0.0) as usize);
+        let inner = Rect { x: x + pad, y: y + pad, w: w - pad * 2.0, h: chart };
+        let rows = (0..count).map(|i| Rect { y: first + row * i as f32, h: row, ..inner }).collect();
+        let rect = Rect { x, y, w, h: first + row * count as f32 + pad - y };
+        self.panel = Some(Panel { rect, histogram: inner, rows });
+        if let Some((_, r)) = self.items.iter_mut().find(|(c, _)| *c == Control::Next) {
+            r.x = x - px(12.0) - r.w;
+        }
+    }
+
     pub fn hit(&self, p: Point) -> Option<Hit> {
         if let Some((panel, rows)) = &self.menu
             && panel.contains(p)
@@ -136,7 +165,9 @@ impl Layout {
     }
 
     fn on_panel(&self, p: Point) -> bool {
-        self.menu.as_ref().is_some_and(|(r, _)| r.contains(p)) || self.dock.contains(p) || self.hit(p).is_some()
+        self.menu.as_ref().is_some_and(|(r, _)| r.contains(p)) || self.dock.contains(p)
+            || self.panel.as_ref().is_some_and(|i| i.rect.contains(p))
+            || self.hit(p).is_some()
     }
 }
 
@@ -245,6 +276,24 @@ fn decimal(v: f64) -> String {
     format!("{v:.1}").replace('.', ",")
 }
 
+/// Datos presentes, con su etiqueta.
+pub fn info_rows(i: &Info) -> Vec<(&'static str, String)> {
+    let e = &i.exif;
+    let iso = e.iso.as_ref().map(|s| s.trim_start_matches("ISO ").to_string());
+    [
+        (text::CAMERA, e.camera.clone()),
+        (text::LENS, e.lens.clone()),
+        (text::FOCAL, e.focal.clone()),
+        (text::APERTURE, e.aperture.clone()),
+        (text::SHUTTER, e.shutter.clone()),
+        (text::SENSITIVITY, iso),
+        (text::SPACE, Some(i.space.clone())),
+    ]
+    .into_iter()
+    .filter_map(|(label, v)| Some((label, v?)))
+    .collect()
+}
+
 /// `nombre.ext · ancho×alto (MP) · peso · formato`
 pub fn title(name: &str, w: u32, h: u32, bytes: u64) -> String {
     let mp = w as f64 * h as f64 / 1e6;
@@ -303,7 +352,7 @@ mod tests {
                 let of = |c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
                 let window: Vec<Rect> = [Control::Minimize, Control::Maximize, Control::CloseWindow].map(of).into();
                 let dock: Vec<Rect> =
-                    [Control::ZoomOut, Control::ZoomMenu, Control::ZoomIn, Control::Fullscreen].map(of).into();
+                    [Control::ZoomOut, Control::ZoomMenu, Control::ZoomIn, Control::Info, Control::Fullscreen].map(of).into();
                 let free = [l.titlebar, l.dock, l.counter, of(Control::Prev), of(Control::Next)];
                 for group in [&window[..], &dock[..], &free[..]] {
                     for (i, a) in group.iter().enumerate() {
@@ -316,6 +365,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn info_panel_never_covers_controls() {
+        for win in [(480.0, 360.0), (960.0, 600.0), (3840.0, 2160.0)] {
+            for s in [1.0, 1.5, 2.0] {
+                let mut l = layout((win.0 * s, win.1 * s), s);
+                l.add_panel(7, s);
+                let p = l.panel.clone().unwrap();
+                let of = |c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
+                for r in [l.titlebar, l.dock, l.counter, of(Control::Prev), of(Control::Next)] {
+                    assert!(!p.rect.overlaps(&r), "{win:?} {s} {r:?} {p:?}");
+                }
+                assert!(!of(Control::Next).overlaps(&of(Control::Prev)));
+                assert!(!p.rows.is_empty());
+                for r in p.rows.iter().chain([&p.histogram]) {
+                    assert!(p.rect.contains((r.x, r.y)) && p.rect.contains((r.x + r.w - 1.0, r.y + r.h - 1.0)));
+                }
+            }
+        }
+        let mut l = layout(WIN, 1.0);
+        l.add_panel(7, 1.0);
+        let p = l.panel.clone().unwrap();
+        assert_eq!(p.rows.len(), 7);
+        assert_eq!(Ui::new(Instant::now()).press(Instant::now(), center(p.rect), &l), Press::Used);
+    }
+
+    #[test]
+    fn info_rows_skip_missing_values() {
+        use crate::metadata::{Exif, Histogram};
+        let zero = [0; 256];
+        let histogram = Histogram { r: zero, g: zero, b: zero, luma: zero };
+        let exif = Exif { iso: Some("ISO 100".into()), ..Default::default() };
+        let rows = info_rows(&Info { exif, space: "sRGB".into(), histogram });
+        assert_eq!(rows, [("ISO", "100".to_string()), ("Color", "sRGB".to_string())]);
     }
 
     #[test]
