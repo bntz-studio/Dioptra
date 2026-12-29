@@ -77,3 +77,19 @@ Cinco repeticiones por archivo, mismo método. Panel y tira cerrados.
 | HEIC iPhone | 926 ms | 1100 ms | 5.1 ms | 20.6 ms | 575 MB |
 
 Ejecutable: 884736 bytes.
+
+## Versión final frente a las metas (2026-12-29)
+
+Cinco repeticiones por archivo, mismo método. Metas: JPEG < 300 ms, CR2 y ARW < 400 ms, paso < 50 ms, memoria < 300 MB, ejecutable < 10 MB.
+
+| Archivo | Abrir | Peor | Paso | Peor | Memoria |
+|---|---|---|---|---|---|
+| JPEG 25 MP | 191 ms | 217 ms | 4.7 ms | 19.3 ms | 224 MB |
+| CR2 24 MP | 188 ms | 195 ms | 4.5 ms | 17.4 ms | 163 MB |
+| ARW 33 MP | 207 ms | 222 ms | 5.4 ms | 9.3 ms | 216 MB |
+| DNG Galaxy S25 | 203 ms | 222 ms | 6.7 ms | 16.5 ms | 210 MB |
+| HEIC iPhone | 961 ms | 974 ms | 6.8 ms | 18.3 ms | 572 MB |
+
+60 flechas seguidas en ARW, ventana de 1200x800, con panel y tira: mediana 16,6 ms por paso, que es un fotograma.
+
+Ejecutable: 950784 bytes.
