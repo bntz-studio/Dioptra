@@ -15,3 +15,5 @@ pub mod metadata;
 pub mod thumbs;
 pub mod store;
 pub mod shell;
+pub mod instance;
+pub mod install;

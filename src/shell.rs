@@ -240,10 +240,10 @@ fn wallpaper_file(pic: Picture, turns: u8, dir: &Path) -> Result<PathBuf> {
 }
 
 /// COM con el modo que piden las funciones del Explorador, mientras exista.
-struct Sta(bool);
+pub struct Sta(bool);
 
 impl Sta {
-    fn new() -> Sta {
+    pub fn start() -> Sta {
         // SAFETY: se equilibra al soltarlo, solo si se inició.
         Sta(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok())
     }
@@ -353,7 +353,7 @@ fn recycle_to(path: &Path) -> std::result::Result<Option<PathBuf>, RecycleError>
         return Ok(None);
     }
     let outcome = Arc::new(Mutex::new(Outcome::default()));
-    let _com = Sta::new();
+    let _com = Sta::start();
     // SAFETY: objetos de este hilo, soltados antes de cerrar COM.
     let ran = unsafe {
         (|| -> Result<bool> {
@@ -385,7 +385,7 @@ fn recycle_to(path: &Path) -> std::result::Result<Option<PathBuf>, RecycleError>
 
 /// Abre la carpeta de la foto con ella seleccionada.
 fn reveal(path: &Path) -> Result<()> {
-    let _com = Sta::new();
+    let _com = Sta::start();
     // SAFETY: la lista de identificadores se libera tras usarla.
     unsafe {
         let id = ILCreateFromPathW(&HSTRING::from(path));
@@ -399,7 +399,7 @@ fn reveal(path: &Path) -> Result<()> {
 }
 
 fn set_wallpaper(file: &Path) -> Result<()> {
-    let _com = Sta::new();
+    let _com = Sta::start();
     // SAFETY: objeto de este hilo, soltado antes de cerrar COM.
     unsafe {
         let desktop: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
@@ -407,9 +407,10 @@ fn set_wallpaper(file: &Path) -> Result<()> {
     }
 }
 
-fn open_default_apps() -> Result<()> {
-    let _com = Sta::new();
-    let page = w!("ms-settings:defaultapps");
+/// Página de Windows para elegir el visor como predeterminado.
+pub fn open_default_apps() -> Result<()> {
+    let _com = Sta::start();
+    let page = w!("ms-settings:defaultapps?registeredAppUser=Visor");
     // SAFETY: cadenas constantes. Un valor mayor que 32 indica éxito.
     let code = unsafe { ShellExecuteW(None, w!("open"), page, None, None, SW_SHOWNORMAL) };
     if code.0 as isize > 32 { Ok(()) } else { Err(E_FAIL.into()) }

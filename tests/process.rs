@@ -4,6 +4,9 @@ use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
+
 fn bmp(w: u32, h: u32) -> Vec<u8> {
     let data = w * 3 * h;
     let mut b = b"BM".to_vec();
@@ -12,6 +15,57 @@ fn bmp(w: u32, h: u32) -> Vec<u8> {
     }
     b.resize(b.len() + data as usize, 120);
     b
+}
+
+/// Ventana visible de un proceso.
+fn window_of(pid: u32) -> Option<HWND> {
+    let mut hwnd = HWND::default();
+    // SAFETY: consultas sin efectos.
+    unsafe {
+        loop {
+            hwnd = FindWindowExW(None, Some(hwnd), None, None).ok()?;
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            if owner == pid && IsWindowVisible(hwnd).as_bool() {
+                return Some(hwnd);
+            }
+        }
+    }
+}
+
+#[test]
+fn second_instance_sends_unicode_path() {
+    let dir = std::env::temp_dir().join(format!("visor-segunda-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, bmp(300, 200)).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_visor"));
+        c.env("LOCALAPPDATA", &dir).env("VISOR_INSTANCIA", format!("segunda-{}", std::process::id()));
+        c.arg(path).spawn().unwrap()
+    };
+    // Arrancan casi a la vez, como al abrir varias fotos juntas en el Explorador.
+    let mut first = start("a.bmp");
+    std::thread::sleep(Duration::from_millis(30));
+    let mut second = start("Ñandú 📷.bmp");
+    let limit = Instant::now() + Duration::from_secs(5);
+    let mut title = String::new();
+    let mut ended = None;
+    while Instant::now() < limit && !(ended.is_some() && title.starts_with("Ñandú 📷.bmp")) {
+        std::thread::sleep(Duration::from_millis(20));
+        ended = ended.or(second.try_wait().unwrap());
+        if let Some(h) = window_of(first.id()) {
+            let mut buf = [0u16; 200];
+            // SAFETY: el búfer es local y se pasa con su tamaño.
+            let n = unsafe { GetWindowTextW(h, &mut buf) } as usize;
+            title = String::from_utf16_lossy(&buf[..n]);
+        }
+    }
+    let alive = first.try_wait().unwrap().is_none();
+    let _ = (first.kill(), first.wait(), second.kill(), second.wait());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(alive && ended.is_some_and(|s| s.success()), "{ended:?}");
+    assert!(title.starts_with("Ñandú 📷.bmp"), "{title}");
 }
 
 #[test]
@@ -46,10 +100,9 @@ fn opens_steps_and_exits_promptly() {
 /// Cerrar con los hilos de decodificación en reposo no debe provocar un fallo del programa.
 #[test]
 fn closing_an_idle_viewer_is_clean() {
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, THREAD_ERROR_MODE};
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_KEYDOWN};
-    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN};
 
     let path = std::env::temp_dir().join(format!("visor-idle-{}.bmp", std::process::id()));
     std::fs::write(&path, bmp(1600, 1200)).unwrap();
@@ -57,19 +110,11 @@ fn closing_an_idle_viewer_is_clean() {
     // `cargo` los desactiva y el fallo pasaría inadvertido: el código de salida es 0 igualmente.
     // SAFETY: solo cambia un ajuste de este proceso de prueba y sus hijos.
     unsafe { SetErrorMode(THREAD_ERROR_MODE(0)) };
-    let mut child = Command::new(env!("CARGO_BIN_EXE_visor")).env("LOCALAPPDATA", std::env::temp_dir().join("visor-idle-datos")).arg(&path).spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_visor")).env("LOCALAPPDATA", std::env::temp_dir().join("visor-idle-datos")).env("VISOR_INSTANCIA", format!("reposo-{}", std::process::id())).arg(&path).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(1200));
+    let hwnd = window_of(child.id()).expect("ventana del visor");
     // SAFETY: solo se escribe a la ventana del proceso creado aquí.
     unsafe {
-        let mut hwnd = HWND::default();
-        loop {
-            hwnd = FindWindowExW(None, Some(hwnd), w!("Visor"), None).expect("ventana del visor");
-            let mut pid = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == child.id() {
-                break;
-            }
-        }
         PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0)).unwrap();
     }
     let start = Instant::now();

@@ -12,6 +12,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
@@ -22,12 +23,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::app::{App, Canvas, Command, Effect, Point};
 use crate::color::{self, Screen};
 use crate::decode::{Detail, Picture};
 use crate::folder::{Entry, Folder};
+use crate::instance;
 use crate::metadata::{self, Info};
 use crate::overlay::{Overlay, Thumb};
 use crate::render::{Renderer, is_lost};
@@ -181,7 +183,10 @@ impl Viewer {
         let name = name.unwrap_or_default();
         let length = name.chars().count();
         let title = match (app.photo_size(), entry) {
-            (Some((w, h)), Some(e)) => ui::title(&name, w, h, e.size),
+            (Some((w, h)), Some(e)) => {
+                let reduced = matches!(&app.canvas, Canvas::Photo(p) if p.reduced);
+                ui::title(&name, w, h, e.size, reduced)
+            },
             _ => name,
         };
         let zoom = app.zoom_target();
@@ -894,6 +899,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 return LRESULT(0);
             }
+            WM_COPYDATA => {
+                // SAFETY: Windows garantiza la estructura mientras dura el mensaje.
+                let Some(path) = instance::receive(&*(lp.0 as *const COPYDATASTRUCT)) else { return LRESULT(0) };
+                // Aún arrancando: el otro visor lo volverá a intentar.
+                if with(hwnd, |_| ()).is_none() {
+                    return LRESULT(0);
+                }
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                if let Some(p) = path {
+                    send(hwnd, Command::Open(p));
+                }
+                return LRESULT(1);
+            }
             WM_DROPFILES => {
                 if let Some(p) = dropped_file(HDROP(wp.0 as _)) {
                     send(hwnd, Command::Open(p));
@@ -987,6 +1008,12 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         }
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let name = instance::name();
+        // Recurso 1, incrustado por `build.rs`. Sin él, Windows usa su icono genérico.
+        let icon = |side| {
+            let h = LoadImageW(Some(instance), PCWSTR(1 as _), IMAGE_ICON, side, side, LR_DEFAULTCOLOR);
+            h.map(|h| HICON(h.0)).unwrap_or_default()
+        };
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
@@ -994,14 +1021,16 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: CreateSolidBrush(COLORREF(0x121212)),
-            lpszClassName: w!("Visor"),
+            hIcon: icon(GetSystemMetrics(SM_CXICON)),
+            hIconSm: icon(GetSystemMetrics(SM_CXSMICON)),
+            lpszClassName: PCWSTR(name.as_ptr()),
             ..Default::default()
         };
         RegisterClassExW(&class);
         let (w, h) = ((work.right - work.left) * 3 / 4, (work.bottom - work.top) * 3 / 4);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("Visor"),
+            &name,
             w!("Visor"),
             WS_OVERLAPPEDWINDOW,
             work.left + (work.right - work.left - w) / 2,

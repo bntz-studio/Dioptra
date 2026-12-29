@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::PCWSTR;
 
-const EXTENSIONS: &[&str] = &[
+pub const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "avif", "heic", "heif", "arw", "srf", "sr2", "cr2",
     "cr3", "dng", "nef", "raf",
 ];

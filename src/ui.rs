@@ -477,7 +477,7 @@ pub fn info_rows(i: &Info) -> Vec<(&'static str, String)> {
 }
 
 /// `nombre.ext · ancho×alto (MP) · peso · formato`
-pub fn title(name: &str, w: u32, h: u32, bytes: u64) -> String {
+pub fn title(name: &str, w: u32, h: u32, bytes: u64, reduced: bool) -> String {
     let mp = w as f64 * h as f64 / 1e6;
     let mp = if mp < 9.95 { decimal(mp) } else { format!("{mp:.0}") };
     let mb = bytes as f64 / (1 << 20) as f64;
@@ -485,6 +485,9 @@ pub fn title(name: &str, w: u32, h: u32, bytes: u64) -> String {
     let mut t = format!("{name} · {w}×{h} ({mp} MP) · {size}");
     if let Some((_, ext)) = name.rsplit_once('.') {
         t += &format!(" · {}", ext.to_uppercase());
+    }
+    if reduced {
+        t += &format!(" · {}", text::REDUCED);
     }
     t
 }
@@ -634,9 +637,10 @@ mod tests {
 
     #[test]
     fn title_format() {
-        assert_eq!(title("a.ARW", 7008, 4672, 52_324_000), "a.ARW · 7008×4672 (33 MP) · 49,9 MB · ARW");
-        assert_eq!(title("b.min.png", 800, 600, 2048), "b.min.png · 800×600 (0,5 MP) · 2 KB · PNG");
-        assert_eq!(title("sin", 4000, 3000, 10), "sin · 4000×3000 (12 MP) · 1 KB");
+        assert_eq!(title("a.ARW", 7008, 4672, 52_324_000, false), "a.ARW · 7008×4672 (33 MP) · 49,9 MB · ARW");
+        assert_eq!(title("b.min.png", 800, 600, 2048, false), "b.min.png · 800×600 (0,5 MP) · 2 KB · PNG");
+        assert_eq!(title("sin", 4000, 3000, 10, false), "sin · 4000×3000 (12 MP) · 1 KB");
+        assert_eq!(title("a.dng", 1024, 683, 2048, true), "a.dng · 1024×683 (0,7 MP) · 2 KB · DNG · vista reducida");
     }
 
     #[test]
