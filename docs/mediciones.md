@@ -20,3 +20,18 @@ Mediana de 5 lecturas con el archivo ya en la caché de disco de Windows; "prime
 | HEIC iPhone, 12 MP | 528 ms | 946 ms | 729 ms |
 
 Memoria máxima decodificando a tamaño completo: 430 MB.
+
+## Puerta 1 (2026-12-29)
+
+Desde que se crea el proceso hasta que la foto está en pantalla, con el archivo ya leído antes por Windows. "Paso" es avanzar a una foto precargada. No mide el primer arranque tras encender el PC.
+
+| Archivo | Repeticiones | Abrir | Peor | Paso | Peor | Memoria | Pico |
+|---|---|---|---|---|---|---|---|
+| JPEG 25 MP | 10 | 218 ms | 270 ms | 2.7 ms | 22.7 ms | 202 MB | 236 MB |
+| CR2 24 MP | 10 | 175 ms | 188 ms | 2.2 ms | 15.8 ms | 141 MB | 142 MB |
+| ARW 33 MP | 10 | 234 ms | 258 ms | 2.5 ms | 6 ms | 196 MB | 205 MB |
+| DNG Galaxy S25 | 10 | 212 ms | 239 ms | 2 ms | 15.6 ms | 173 MB | 177 MB |
+| JPEG progresivo 40 MP | 3 | 754 ms | 756 ms | 2.9 ms | 17.3 ms | 196 MB | 228 MB |
+| HEIC 12 MP | 3 | 899 ms | 899 ms | 2.2 ms | 7.6 ms | 556 MB | 625 MB |
+
+Ejecutable: 0.46 MB.

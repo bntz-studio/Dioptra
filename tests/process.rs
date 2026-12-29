@@ -46,11 +46,16 @@ fn opens_steps_and_exits_promptly() {
 #[test]
 fn closing_an_idle_viewer_is_clean() {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, THREAD_ERROR_MODE};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_KEYDOWN};
     use windows::core::w;
 
     let path = std::env::temp_dir().join(format!("visor-idle-{}.bmp", std::process::id()));
     std::fs::write(&path, bmp(1600, 1200)).unwrap();
+    // Con los informes de error activos, un fallo al cerrar retiene el proceso más de 2 s.
+    // `cargo` los desactiva y el fallo pasaría inadvertido: el código de salida es 0 igualmente.
+    // SAFETY: solo cambia un ajuste de este proceso de prueba y sus hijos.
+    unsafe { SetErrorMode(THREAD_ERROR_MODE(0)) };
     let mut child = Command::new(env!("CARGO_BIN_EXE_visor")).arg(&path).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     // SAFETY: solo se escribe a la ventana del proceso creado aquí.
