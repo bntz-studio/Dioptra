@@ -25,10 +25,11 @@ pub struct Entry {
     pub cloud_only: bool,
 }
 
+#[derive(Clone)]
 pub struct Folder {
     pub entries: Vec<Entry>,
     pub index: usize,
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 pub fn is_supported(path: &Path) -> bool {

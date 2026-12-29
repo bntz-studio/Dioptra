@@ -3,3 +3,7 @@ pub mod tiff;
 pub mod decode;
 pub mod cache;
 pub mod worker;
+pub mod app;
+pub mod text;
+pub mod render;
+pub mod window;

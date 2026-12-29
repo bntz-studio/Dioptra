@@ -1,0 +1,473 @@
+//! Ventana sin bordes: recibe entrada, ejecuta efectos y avisa a los hilos.
+
+use std::cell::RefCell;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, Result, w};
+
+use crate::app::{App, Canvas, Command, Effect};
+use crate::decode::Detail;
+use crate::folder::Folder;
+use crate::render::{Renderer, is_lost};
+use crate::text;
+use crate::worker::{Done, Pool};
+
+const WM_EVENTS: u32 = WM_APP + 1;
+const WM_OPEN_DIALOG: u32 = WM_APP + 2;
+const TIMER_CLOUD: usize = 1;
+const TIMER_BENCH: usize = 2;
+const CLOUD_WAIT_MS: u32 = 500;
+const TITLEBAR: i32 = 32;
+const BENCH_STEPS: usize = 10;
+
+enum Event {
+    Done(Done),
+    Listed(PathBuf, io::Result<Folder>),
+    Refreshed(Folder),
+}
+
+/// Entrega resultados de otros hilos a la ventana.
+#[derive(Clone)]
+struct Mailbox {
+    tx: Sender<Event>,
+    hwnd: Arc<AtomicIsize>,
+}
+
+impl Mailbox {
+    fn send(&self, e: Event) {
+        let _ = self.tx.send(e);
+        let hwnd = self.hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            // SAFETY: si la ventana ya no existe, la llamada solo devuelve un error.
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_EVENTS, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+#[derive(Default)]
+struct Bench {
+    open_ms: Option<f64>,
+    steps: Vec<f64>,
+    ticks: u32,
+}
+
+struct Viewer {
+    app: App,
+    pool: Pool,
+    mail: Mailbox,
+    inbox: Receiver<Event>,
+    renderer: Option<Renderer>,
+    waiting: Option<PathBuf>,
+    bench: Option<Bench>,
+}
+
+/// Accede al estado. Devuelve `None` en llamadas anidadas de Windows.
+fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Viewer) -> R) -> Option<R> {
+    // SAFETY: el puntero lo guarda `run`, vive hasta el fin del bucle y solo lo usa este hilo.
+    let cell = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Viewer>).as_ref()? };
+    Some(f(&mut *cell.try_borrow_mut().ok()?))
+}
+
+fn send(hwnd: HWND, cmd: Command) {
+    if let Some(effects) = with(hwnd, |v| v.app.run(cmd)) {
+        perform(hwnd, effects);
+    }
+}
+
+fn perform(hwnd: HWND, effects: Vec<Effect>) {
+    for effect in effects {
+        match effect {
+            Effect::SetWanted(keys) => drop(with(hwnd, |v| v.pool.set_wanted(keys))),
+            Effect::List(path) => {
+                let Some(mail) = with(hwnd, |v| v.mail.clone()) else { continue };
+                std::thread::spawn(move || {
+                    let folder = Folder::open(&path);
+                    mail.send(Event::Listed(path, folder));
+                });
+            }
+            Effect::Refresh => {
+                let Some(Some((mail, mut folder))) = with(hwnd, |v| Some((v.mail.clone(), v.app.folder.clone()?))) else {
+                    continue;
+                };
+                std::thread::spawn(move || {
+                    if folder.refresh().is_ok() {
+                        mail.send(Event::Refreshed(folder));
+                    }
+                });
+            }
+            Effect::WaitCloud(path) => {
+                with(hwnd, |v| v.waiting = Some(path));
+                // SAFETY: temporizador de una ventana propia.
+                unsafe { SetTimer(Some(hwnd), TIMER_CLOUD, CLOUD_WAIT_MS, None) };
+            }
+            Effect::Redraw => {
+                paint(hwnd);
+                let name = with(hwnd, |v| v.app.current_path().and_then(Path::file_name).map(|n| n.to_owned()));
+                let title = match name.flatten() {
+                    Some(n) => format!("{} - {}", n.to_string_lossy(), text::APP),
+                    None => text::APP.into(),
+                };
+                // SAFETY: fuera del préstamo del estado, porque envía mensajes a la ventana.
+                let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(title)) };
+            }
+            // SAFETY: ventana propia y sin préstamos activos.
+            Effect::Quit => drop(unsafe { DestroyWindow(hwnd) }),
+        }
+    }
+}
+
+fn paint(hwnd: HWND) {
+    with(hwnd, |v| {
+        for _ in 0..2 {
+            if v.renderer.is_none() {
+                v.renderer = Renderer::new(hwnd).ok();
+            }
+            let Some(r) = v.renderer.as_mut() else { return };
+            match r.draw(&v.app.canvas) {
+                Err(e) if is_lost(&e) => v.renderer = None,
+                _ => break,
+            }
+        }
+        if let (Some(b), Canvas::Photo(_)) = (v.bench.as_mut(), &v.app.canvas)
+            && b.open_ms.is_none()
+        {
+            // SAFETY: espera a que el sistema componga el fotograma.
+            let _ = unsafe { DwmFlush() };
+            b.open_ms = Some(process_age_ms());
+            // SAFETY: temporizador de una ventana propia.
+            unsafe { SetTimer(Some(hwnd), TIMER_BENCH, 10, None) };
+        }
+    });
+}
+
+fn process_age_ms() -> f64 {
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    let (mut created, mut a, mut b, mut c) = Default::default();
+    // SAFETY: todas las salidas son variables locales.
+    unsafe {
+        let _ = GetProcessTimes(GetCurrentProcess(), &mut created, &mut a, &mut b, &mut c);
+        (ticks(GetSystemTimePreciseAsFileTime()) - ticks(created)) as f64 / 10_000.0
+    }
+}
+
+/// Avanza una foto ya precargada y mide cuánto tarda en presentarse.
+fn bench_tick(hwnd: HWND) {
+    let Some(Some((ready, finished))) = with(hwnd, |v| {
+        let ready = v.app.is_ready(1);
+        let b = v.bench.as_mut()?;
+        b.ticks += 1;
+        Some((ready, b.steps.len() >= BENCH_STEPS || b.ticks > 1500))
+    }) else {
+        return;
+    };
+    if finished {
+        with(hwnd, |v| {
+            let Some(b) = v.bench.take() else { return };
+            let mut steps = b.steps;
+            steps.sort_by(f64::total_cmp);
+            let mut m = PROCESS_MEMORY_COUNTERS::default();
+            // SAFETY: `m` vive durante la llamada y se pasa su tamaño real.
+            let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size_of_val(&m) as u32) };
+            println!(
+                "abrir={:.0} pasos={} mediana={:.1} peor={:.1} memoria={} pico={}",
+                b.open_ms.unwrap_or(-1.0),
+                steps.len(),
+                steps.get(steps.len() / 2).unwrap_or(&-1.0),
+                steps.last().unwrap_or(&-1.0),
+                m.WorkingSetSize / 1_000_000,
+                m.PeakWorkingSetSize / 1_000_000
+            );
+        });
+        send(hwnd, Command::Close);
+    } else if ready {
+        let start = Instant::now();
+        send(hwnd, Command::Next);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        with(hwnd, |v| if let Some(b) = v.bench.as_mut() { b.steps.push(ms) });
+    }
+}
+
+fn drain(hwnd: HWND) {
+    while let Some(Ok(event)) = with(hwnd, |v| v.inbox.try_recv()) {
+        match event {
+            Event::Done(d) => {
+                if let Some(effects) = with(hwnd, |v| v.app.on_done(d)) {
+                    perform(hwnd, effects);
+                }
+            }
+            Event::Listed(p, r) => send(hwnd, Command::Listed(p, r)),
+            Event::Refreshed(f) => send(hwnd, Command::Refreshed(f)),
+        }
+    }
+}
+
+fn open_dialog(hwnd: HWND) -> Result<PathBuf> {
+    // SAFETY: COM se inicia en este hilo y la ruta devuelta se libera tras copiarla.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("Fotos"),
+            pszSpec: w!(
+                "*.jpg;*.jpeg;*.png;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.avif;*.heic;*.heif;*.arw;*.srf;*.sr2;*.cr2;*.cr3;*.dng;*.nef;*.raf"
+            ),
+        }])?;
+        dialog.Show(Some(hwnd))?;
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = PathBuf::from(HSTRING::from_wide(name.as_wide()).to_os_string());
+        CoTaskMemFree(Some(name.0.cast()));
+        Ok(path)
+    }
+}
+
+fn dropped_file(drop: HDROP) -> Option<PathBuf> {
+    // SAFETY: `drop` viene de WM_DROPFILES y se libera una sola vez.
+    unsafe {
+        let len = DragQueryFileW(drop, 0, None);
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = DragQueryFileW(drop, 0, Some(&mut buf));
+        DragFinish(drop);
+        (n > 0).then(|| PathBuf::from(HSTRING::from_wide(&buf[..n as usize]).to_os_string()))
+    }
+}
+
+fn scaled(hwnd: HWND, v: i32) -> i32 {
+    // SAFETY: consulta sin efectos.
+    v * unsafe { GetDpiForWindow(hwnd) } as i32 / 96
+}
+
+fn hit_test(hwnd: HWND, l: LPARAM) -> u32 {
+    let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
+    let mut r = RECT::default();
+    // SAFETY: `r` es una salida local.
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+        if !IsZoomed(hwnd).as_bool() {
+            let edge = scaled(hwnd, 8);
+            let (left, right) = (x < r.left + edge, x >= r.right - edge);
+            let (top, bottom) = (y < r.top + edge, y >= r.bottom - edge);
+            match (left, right, top, bottom) {
+                (true, _, true, _) => return HTTOPLEFT,
+                (_, true, true, _) => return HTTOPRIGHT,
+                (true, _, _, true) => return HTBOTTOMLEFT,
+                (_, true, _, true) => return HTBOTTOMRIGHT,
+                (true, ..) => return HTLEFT,
+                (_, true, ..) => return HTRIGHT,
+                (_, _, true, _) => return HTTOP,
+                (.., true) => return HTBOTTOM,
+                _ => {}
+            }
+        }
+    }
+    if y < r.top + scaled(hwnd, TITLEBAR) { HTCAPTION } else { HTCLIENT }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: Windows garantiza los parámetros de cada mensaje.
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE if wp.0 != 0 => {
+                // Toda la ventana es lienzo. Maximizada, Windows la extiende fuera de la pantalla.
+                if IsZoomed(hwnd).as_bool() {
+                    let dpi = GetDpiForWindow(hwnd);
+                    let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let (x, y) = (
+                        GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad,
+                        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad,
+                    );
+                    let r = &mut (*(lp.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+                    r.left += x;
+                    r.right -= x;
+                    r.top += y;
+                    r.bottom -= y;
+                }
+                return LRESULT(0);
+            }
+            WM_NCHITTEST => return LRESULT(hit_test(hwnd, lp) as isize),
+            // Evita que Windows dibuje su borde clásico.
+            WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wp, LPARAM(-1)),
+            WM_PAINT => {
+                let _ = ValidateRect(Some(hwnd), None);
+                paint(hwnd);
+                return LRESULT(0);
+            }
+            WM_SIZE => {
+                paint(hwnd);
+                return LRESULT(0);
+            }
+            WM_ACTIVATE if wp.0 & 0xFFFF != 0 => send(hwnd, Command::Recheck),
+            WM_EVENTS => {
+                drain(hwnd);
+                return LRESULT(0);
+            }
+            WM_TIMER => {
+                match wp.0 {
+                    TIMER_CLOUD => {
+                        let _ = KillTimer(Some(hwnd), TIMER_CLOUD);
+                        if let Some(Some(p)) = with(hwnd, |v| v.waiting.take()) {
+                            send(hwnd, Command::CloudReady(p));
+                        }
+                    }
+                    TIMER_BENCH => bench_tick(hwnd),
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                match VIRTUAL_KEY(wp.0 as u16) {
+                    VK_RIGHT => send(hwnd, Command::Next),
+                    VK_LEFT => send(hwnd, Command::Prev),
+                    VK_ESCAPE => send(hwnd, Command::Close),
+                    VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_OPEN_DIALOG => {
+                if let Ok(p) = open_dialog(hwnd) {
+                    send(hwnd, Command::Open(p));
+                }
+                return LRESULT(0);
+            }
+            WM_DROPFILES => {
+                if let Some(p) = dropped_file(HDROP(wp.0 as _)) {
+                    send(hwnd, Command::Open(p));
+                }
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
+    let (tx, inbox) = channel();
+    let mail = Mailbox { tx, hwnd: Arc::default() };
+    // SAFETY: inicialización de la ventana en el hilo principal.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &mut info);
+        let (screen, work) = (info.rcMonitor, info.rcWork);
+
+        let fit =
+            Detail::Fit { w: (screen.right - screen.left).max(1) as u32, h: (screen.bottom - screen.top).max(1) as u32 };
+        let to = mail.clone();
+        let pool = Pool::new(2, Arc::new(move |d| to.send(Event::Done(d))));
+        let mut app = App::new(fit);
+        // La foto se empieza a decodificar antes de crear la ventana.
+        let mut start = Vec::new();
+        if let Some(f) = file {
+            for e in app.run(Command::Open(std::path::absolute(&f).unwrap_or(f))) {
+                match e {
+                    Effect::SetWanted(keys) => pool.set_wanted(keys),
+                    e => start.push(e),
+                }
+            }
+        }
+
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: CreateSolidBrush(COLORREF(0x121212)),
+            lpszClassName: w!("Visor"),
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let (w, h) = ((work.right - work.left) * 3 / 4, (work.bottom - work.top) * 3 / 4);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("Visor"),
+            w!("Visor"),
+            WS_OVERLAPPEDWINDOW,
+            work.left + (work.right - work.left - w) / 2,
+            work.top + (work.bottom - work.top - h) / 2,
+            w,
+            h,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        let bench = bench.then(Bench::default);
+        let mail_hwnd = mail.hwnd.clone();
+        let viewer = Box::new(RefCell::new(Viewer { app, pool, mail, inbox, renderer: None, waiting: None, bench }));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *viewer as isize);
+        mail_hwnd.store(hwnd.0 as isize, Ordering::Release);
+
+        // Sombra y esquinas redondeadas de Windows 11 en una ventana sin bordes.
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyBottomHeight: 1, ..Default::default() });
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            size_of_val(&corner) as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        DragAcceptFiles(hwnd, true);
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        perform(hwnd, start);
+        // Recoge lo que terminó antes de existir la ventana.
+        drain(hwnd);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        drop(viewer);
+    }
+    Ok(())
+}
