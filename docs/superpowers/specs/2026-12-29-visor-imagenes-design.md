@@ -1,0 +1,159 @@
+# Visor de imágenes minimalista: diseño
+
+Fecha: 2026-12-29. Estado: aprobado. Actualizado después con el análisis de los DNG y la forma de instalación.
+Base: el PDF "Especificación Técnica - Visor de Imágenes Minimalista para Windows". Donde difieren, vale este documento.
+**[P]** marca una propuesta mía que aún no has confirmado.
+
+## 1. Intención
+
+Un visor para uso personal en Windows 11: estética minimalista, muy rápido y ligero. Doble clic en una foto y aparece sola, sin interfaz que estorbe.
+
+**Lo haría fracasar:** que se sienta lento al abrir o al pasar fotos, que los controles distraigan o que modifique o pierda un original.
+
+**No es:** un editor, un revelador RAW ni un catálogo.
+
+## 2. Lo comprobado en este PC
+
+Equipo: Intel Core 7 150U, gráfica integrada, 16 GB de RAM, pantalla de 1920x1200. Rust y Visual Studio Build Tools instalados. Códecs de Windows para RAW, HEIF, HEVC, AV1 y WebP instalados.
+
+Archivos en Imágenes, Escritorio, Documentos, Descargas y OneDrive (incluye imágenes que no son fotos):
+
+| Formato | Cantidad | Resultado con los códecs de Windows |
+|---|---|---|
+| JPG/JPEG | 11.537 | Funciona |
+| CR2 | 6.660 | Funciona. Canon 1500D: vista previa de 6000x4000 |
+| PNG | 1.390 | No probado |
+| WebP | 1.335 | Funciona |
+| DNG | 1.252 | **Parcial**, ver abajo |
+| AVIF | 267 | Funciona |
+| ARW | 121 | Funciona. Sony A7 IV: vista previa de 7008x4672 |
+| HEIC | 13 | Funciona, cerca de 1 s a tamaño completo |
+| CR3, NEF, RAF | 0 | Sin archivos para probar |
+
+Tiempos de muestras pequeñas (5 archivos por cámara), medidos desde PowerShell y no desde la app:
+
+| | Vista previa incrustada | RAW completo |
+|---|---|---|
+| Canon CR2 | 92-381 ms | 1,3-1,4 s |
+| Sony ARW | 190-229 ms | 1,7-2,0 s |
+
+Consecuencias:
+
+1. **No hace falta decodificar el RAW completo.** La vista previa ya tiene resolución casi total y sirve para ver al 100%.
+2. Los "< 50 ms" del PDF no se alcanzaron con la vista previa completa. La precarga es lo que hará instantánea la navegación. Decodificar a tamaño de pantalla debería acelerar la apertura; está sin medir.
+3. **DNG necesita tratamiento propio.** De 18 DNG locales, los 16 del Galaxy S25 llevan un JPEG incrustado a tamaño completo, que se extraerá sin WIC. Los 2 de Canon convertidos solo llevan un JPEG de 1024 px (el resto es JPEG XL) y se verán como "vista reducida".
+4. **1.399 RAW están solo en la nube** (1.234 DNG y 165 CR2). Precargarlos los descargaría sin que lo pidas.
+
+## 3. Enfoques considerados
+
+| Enfoque | A favor | En contra |
+|---|---|---|
+| **Rust nativo (elegido por ti)** | Apertura y memoria mínimas, acceso directo a los códecs | La interfaz se dibuja a mano |
+| Tauri + React (PDF) | Interfaz más fácil de crear | Arranca WebView2 en cada apertura; HEIC, TIFF y RAW exigen conversión |
+
+## 4. Experiencia
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ DSC0412.ARW · 7008×4672 (33 MP) · 49,9 MB · ARW   ─ □ ✕  │
+│                                          ┌─────────────┐ │
+│                                          │ ▁▃▇▅▂▁      │ │
+│  ‹              F O T O                  │ 35 mm  f/4  │›│
+│                                          │ 1/250  100  │ │
+│                                          └─────────────┘ │
+│ 12 / 240     ( −  Ajustar  +  │ ⟳  ☆  ⛶  ⓘ  │ … )       │
+└──────────────────────────────────────────────────────────┘
+```
+
+**Estilo:** lienzo `#121212`; superficies `rgba(30,30,30,0.72)` con desenfoque de 16 px y borde blanco al 8%; texto `#F3F3F3` y secundario `#9E9E9E`; Segoe UI Variable.
+
+**Controles:** aparecen al mover el ratón y se desvanecen en 300 ms tras 3 s de inactividad. No se ocultan con el cursor encima ni con un menú abierto. [P]
+
+**Panel EXIF e histograma:** oculto la primera vez; después recuerda tu elección. [P] Muestra cámara, lente, focal, apertura, velocidad, ISO y espacio de color. Un dato ausente no se muestra. En RAW, el histograma es el de la vista previa JPEG.
+
+**Tira de miniaturas:** oculta; aparece con `T` o al llevar el cursor al borde inferior.
+
+**Sin archivo:** abrir la app sola muestra "Arrastra una foto o pulsa Ctrl+O". También se puede arrastrar una foto a la ventana. [P]
+
+| Entrada | Acción |
+|---|---|
+| `←` / `→` | Anterior / siguiente; se detiene en los extremos [P] |
+| Rueda | Zoom centrado en el cursor |
+| Arrastrar | Mover la foto ampliada |
+| Doble clic | Ajustar / 100% |
+| `I`, `T` | Panel EXIF, miniaturas |
+| `F` o `F11` | Pantalla completa |
+| `R` | Rotar 90° en sentido horario |
+| `S` | Favorito [P] |
+| `Ctrl+C` | Copiar la imagen |
+| `Supr` | A la Papelera, con "Deshacer" durante 6 s [P] |
+| `Esc` | Salir de pantalla completa; si no, cerrar |
+
+**Menú …:** abrir en el Explorador, copiar ruta, fondo de pantalla, eliminar y aplicaciones predeterminadas.
+
+## 5. Reglas de comportamiento
+
+- **Originales intactos.** La app nunca escribe en una foto. La única acción sobre archivos es moverlos a la Papelera cuando lo pides.
+- **Rotación:** solo cambia la vista y se recuerda. [P] Se respeta la orientación EXIF.
+- **Favoritos y rotaciones:** se guardan por ruta en un JSON en `%LOCALAPPDATA%`. Mover o renombrar un archivo fuera de la app pierde su marca. [P]
+- **Papelera:** si la unidad no tiene Papelera, no se borra y se avisa. [P]
+- **Orden:** por nombre con orden natural (`foto2` antes que `foto10`). No copia otros órdenes que tengas en el Explorador. [P]
+- **RAW + JPEG del mismo disparo:** aparecen como dos fotos. [P]
+- **Archivos solo en la nube:** nunca se precargan. En la tira llevan un icono de nube y se descargan solo al abrirlos o al detenerte 500 ms en ellos. [P]
+- **Archivos dañados o no compatibles:** mensaje breve en el lienzo; la navegación sigue.
+- **Ventana única:** abrir otra foto reutiliza la ventana. [P]
+- **Color:** se convierte del perfil incrustado al de la pantalla; sin perfil se asume sRGB.
+- **Idioma:** español, con los textos reunidos en un solo módulo para añadir inglés después. [P]
+
+## 6. Arquitectura
+
+Rust con el crate `windows`: Win32 para la ventana, Direct2D/DirectWrite para dibujar y WIC para decodificar.
+
+| Módulo | Responsabilidad |
+|---|---|
+| `app` | Estado y órdenes; sin dependencias de Windows |
+| `window` | Ventana sin bordes, entrada, DPI, ajuste de ventanas de Windows 11 |
+| `render` | Foto, zoom, color, desenfoque |
+| `ui` | Controles, fundidos, zonas de clic |
+| `decode` | Elegir decodificador, vista previa RAW, escala, orientación |
+| `cache` | Precarga, prioridades, cancelación, límite de memoria |
+| `folder` | Lista, orden, cambios en la carpeta, estado en la nube |
+| `metadata` | EXIF e histograma |
+| `store` | Ajustes, favoritos y rotaciones, con escritura atómica |
+| `shell` | Papelera, portapapeles, fondo, Explorador, asociaciones |
+
+**Flujo:** ruta → decodificar a tamaño de pantalla en un hilo de trabajo → mostrar → precargar `n+1`, `n-1`, `n+2` → EXIF e histograma. La resolución completa se carga solo al ampliar. El hilo de la ventana nunca espera al disco. Al pasar fotos deprisa se cancela el trabajo obsoleto.
+
+**RAW y DNG:** buscar primero el mayor JPEG incrustado; si no hay, probar WIC. Si la imagen es pequeña, indicar "vista reducida"; si no hay ninguna, mostrar el mensaje de no compatible.
+
+## 7. Objetivos medibles
+
+Son metas que se comprobarán en este PC, no resultados.
+
+| Medida | Meta |
+|---|---|
+| Apertura hasta ver un JPEG | < 300 ms |
+| Apertura hasta ver un CR2 o ARW | < 400 ms |
+| Pasar a una foto precargada | < 50 ms |
+| Memoria navegando, sin ampliar | < 300 MB |
+| Ejecutable | < 10 MB |
+
+Las metas de apertura excluyen el primer arranque tras encender el PC y los archivos en la nube.
+
+## 8. Orden de trabajo
+
+1. **Núcleo rápido:** ventana, abrir, flechas, precarga y vista previa RAW. Medir las metas y resolver DNG. Si no se cumplen, se revisa contigo antes de seguir.
+2. **Interacción:** zoom, movimiento, pantalla completa, controles y fundidos.
+3. **Información:** EXIF, histograma, color y miniaturas.
+4. **Acciones:** rotar, favoritos, copiar, Papelera y menú.
+5. **Instalación:** icono, instalación por usuario desde el propio ejecutable y asociaciones de archivos. Windows exige que elijas tú la app predeterminada.
+
+**Pruebas:** automáticas para orden, caché, zoom, almacenamiento y elección de decodificador; archivos de muestra por formato; medición de tiempos y memoria. Las pruebas de Papelera usan solo archivos creados para ello.
+
+## 9. Fuera de la primera versión
+
+Recorte, compartir, SVG, inglés, revelado RAW completo, GIF animado (se ve el primer fotograma) y segundo instalador. CR3, NEF y RAF se intentarán abrir con Windows, sin garantía por falta de archivos de prueba.
+
+## 10. A criterio de quien lo construya
+
+Versiones de dependencias, detalles de animación, dibujo de iconos, número de hilos y herramienta del instalador, siempre que se respeten las secciones 5 y 7.
