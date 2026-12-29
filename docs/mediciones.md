@@ -63,3 +63,17 @@ Cinco repeticiones por archivo, mismo método que la puerta 1.
 | HEIC iPhone (Display P3) | 906 ms | 996 ms | 5 ms | 17.1 ms | 551 MB |
 
 Ejecutable: 658944 bytes.
+
+## Etapa 4 (2026-12-29)
+
+Cinco repeticiones por archivo, mismo método. Panel y tira cerrados.
+
+| Archivo | Abrir | Peor | Paso | Peor | Memoria |
+|---|---|---|---|---|---|
+| JPEG 25 MP | 206 ms | 260 ms | 6.7 ms | 17.9 ms | 229 MB |
+| CR2 24 MP | 180 ms | 200 ms | 4.4 ms | 20.5 ms | 161 MB |
+| ARW 33 MP | 235 ms | 267 ms | 5 ms | 11.8 ms | 217 MB |
+| DNG Galaxy S25 | 226 ms | 244 ms | 7 ms | 20.6 ms | 203 MB |
+| HEIC iPhone | 926 ms | 1100 ms | 5.1 ms | 20.6 ms | 575 MB |
+
+Ejecutable: 884736 bytes.
