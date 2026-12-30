@@ -38,6 +38,11 @@ pub const NO_FAVORITES: &str = "No hay favoritas en esta carpeta";
 pub const FAVORITES_COPIED: &str = "Favoritas copiadas";
 pub const FAVORITES_PARTIAL: &str = "No se copiaron todas las favoritas";
 pub const SAME_FOLDER: &str = "Las favoritas ya están en esa carpeta";
+pub const SORT_BY_DATE: &str = "Ordenar por fecha";
+/// Sustituye a la anterior mientras se ordena por fecha.
+pub const SORT_BY_NAME: &str = "Ordenar por nombre";
+pub const SORTED_BY_DATE: &str = "Por fecha: de la más antigua a la más reciente";
+pub const SORTED_BY_NAME: &str = "Por nombre";
 pub const SHOW_CLIPPING: &str = "Marcar luces y sombras";
 /// Sustituye a la anterior mientras se marcan.
 pub const HIDE_CLIPPING: &str = "Quitar marcas";

@@ -239,6 +239,7 @@ impl Viewer {
             fullscreen: app.fullscreen,
             filtered: app.filtered,
             clipping: app.clipping,
+            by_date: app.by_date(),
             favorite: app.current_path().is_some_and(|p| app.store.favorite(p)),
             rows: app.info().map(ui::info_rows).unwrap_or_default(),
             histogram: app.info().map(|i| i.histogram.clone()),

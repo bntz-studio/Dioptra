@@ -195,3 +195,9 @@ Anterior y siguiente están siempre en los bordes y a la misma altura. Con el pa
 ## Teclas para moverse
 
 - `Inicio` y `Fin` van a la primera y a la última foto de la carpeta, o de las favoritas si solo se ven esas. `Espacio` pasa a la siguiente y `Mayús+Espacio` vuelve a la anterior. En los extremos no dan la vuelta.
+
+## Orden por fecha
+
+- El menú `…` alterna entre ordenar por nombre y por fecha, de la más antigua a la más reciente. La foto abierta no cambia y la elección se recuerda para todas las carpetas.
+- Se usa la fecha de modificación del archivo: viene con el listado, sin abrir ni descargar ninguna foto. En una muestra de 95 fotos propias coincidió con la de captura en 92. Editar o girar una foto con otro programa puede moverla al final.
+- Con la misma fecha, se ordena por nombre.

@@ -15,6 +15,7 @@ struct Data {
     rotations: BTreeMap<String, u8>,
     info: bool,
     strip: bool,
+    by_date: bool,
 }
 
 #[derive(Clone, Default)]
@@ -125,6 +126,16 @@ impl Store {
         self.data.strip = v;
     }
 
+    /// La carpeta se ordena por fecha y no por nombre.
+    pub fn by_date(&self) -> bool {
+        self.data.by_date
+    }
+
+    pub fn set_by_date(&mut self, v: bool) {
+        self.version += 1;
+        self.data.by_date = v;
+    }
+
     /// Escribe un temporal y lo pone en lugar del archivo, para no dejarlo nunca a medias.
     pub fn save(&self) -> io::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
@@ -167,6 +178,9 @@ fn merge(mut disk: Data, base: &Data, mine: &Data) -> Data {
     }
     if mine.strip != base.strip {
         disk.strip = mine.strip;
+    }
+    if mine.by_date != base.by_date {
+        disk.by_date = mine.by_date;
     }
     disk
 }
@@ -332,5 +346,19 @@ mod tests {
         assert!(star("C:/a.jpg") && star("C:/b.jpg") && star("C:/c.jpg"));
         assert!(!star("C:/quitar.jpg"), "la quitó el segundo");
         assert_eq!((s.rotation("C:/b.jpg".as_ref()), s.strip_visible(), s.info_visible()), (1, true, true));
+    }
+
+    #[test]
+    fn remembers_the_order_and_merges_it() {
+        let t = Temp::new("by-date");
+        let mut a = Store::load(t.file());
+        let mut b = Store::load(t.file());
+        assert!(!a.by_date());
+        a.set_by_date(true);
+        a.save().unwrap();
+        b.set_strip_visible(true);
+        b.save().unwrap();
+        let s = Store::load(t.file());
+        assert!(s.by_date() && s.strip_visible());
     }
 }

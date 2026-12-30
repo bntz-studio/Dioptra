@@ -55,6 +55,8 @@ pub enum Command {
     Favorite,
     /// Muestra solo las favoritas de la carpeta, o vuelve a mostrar todas.
     ToggleFavorites(Instant),
+    /// Ordena la carpeta por fecha, o de nuevo por nombre.
+    ToggleOrder(Instant),
     /// Marca las luces quemadas y las sombras sin detalle, o deja de hacerlo.
     ToggleClipping(Instant),
     /// Copia las favoritas de la carpeta a otra que elige el usuario.
@@ -248,6 +250,11 @@ impl App {
                 }
                 // Si falla, la decodificación ya informa del problema.
                 let Ok(mut folder) = result else { return vec![Effect::Redraw] };
+                folder.arrange(self.store.by_date());
+                // Una carpeta se abre por su primera foto.
+                if same_path(&folder.dir, &path) {
+                    folder.index = 0;
+                }
                 self.hide_deleted(&mut folder);
                 self.opening = None;
                 self.accepted = folder.current().map(|e| e.path.clone());
@@ -328,6 +335,19 @@ impl App {
                 }
                 let mut effects = self.request();
                 effects.push(Effect::Redraw);
+                effects
+            }
+            Command::ToggleOrder(now) => {
+                let by_date = !self.store.by_date();
+                self.store.set_by_date(by_date);
+                let mut effects = vec![Effect::Save];
+                if let Some(f) = self.folder.as_mut() {
+                    f.arrange(by_date);
+                    // Las vecinas son otras.
+                    effects.extend(self.request());
+                }
+                let text = if by_date { text::SORTED_BY_DATE } else { text::SORTED_BY_NAME };
+                effects.extend(self.run(Command::Notify(text, now)));
                 effects
             }
             Command::ToggleClipping(now) => {
@@ -498,6 +518,10 @@ impl App {
         }
     }
 
+    pub fn by_date(&self) -> bool {
+        self.store.by_date()
+    }
+
     pub fn set_store(&mut self, store: Store) {
         self.panel = store.info_visible();
         self.strip = store.strip_visible();
@@ -620,6 +644,8 @@ impl App {
     }
 
     fn refreshed(&mut self, mut fresh: Folder) -> Vec<Effect> {
+        // El orden pudo cambiar mientras se leía.
+        fresh.arrange(self.store.by_date());
         self.hide_deleted(&mut fresh);
         // Un archivo recién abierto tiene su propia lista en camino.
         let Some(old) = self.folder.as_ref() else { return Vec::new() };
@@ -1764,5 +1790,50 @@ mod tests {
         assert!(a.run(Command::Last).is_empty(), "ya está en ella");
         assert_eq!(wants(&a.run(Command::First))[0], key(0));
         assert!(a.run(Command::First).is_empty());
+    }
+
+    /// Carpeta de 9 fotos cuyas fechas van al revés que sus nombres.
+    fn backwards(current: &Path) -> Folder {
+        let e = (0..9).map(|i| Entry { path: path(i), size: 1, modified: 100 - i as u64, cloud_only: false }).collect();
+        Folder::from_entries(e, current)
+    }
+    fn order(a: &App) -> Vec<PathBuf> {
+        a.folder.as_ref().unwrap().entries.iter().map(|e| e.path.clone()).collect()
+    }
+
+    #[test]
+    fn date_order_keeps_the_photo_and_changes_its_neighbors() {
+        let mut a = App::new(FIT);
+        a.run(Command::Open(path(2)));
+        a.on_done(done(2));
+        a.run(Command::Listed(path(2), Ok(backwards(&path(2)))));
+        let t = Instant::now();
+        let e = a.run(Command::ToggleOrder(t));
+        assert_eq!((shown(&a), a.current_path()), (Some(2), Some(path(2).as_path())));
+        assert!(e.contains(&Effect::Save) && e.contains(&Effect::Redraw));
+        assert_eq!(wants(&e)[0], key(1), "ahora la siguiente es la 1");
+        assert_eq!(a.notice().map(|n| n.0), Some(text::SORTED_BY_DATE));
+        // Releer la carpeta no lo deshace.
+        a.run(Command::Refreshed(backwards(&path(2))));
+        assert_eq!(order(&a)[0], path(8));
+        a.run(Command::ToggleOrder(t));
+        assert_eq!((order(&a)[0].clone(), a.current_path()), (path(0), Some(path(2).as_path())));
+        assert_eq!(a.notice().map(|n| n.0), Some(text::SORTED_BY_NAME));
+    }
+
+    #[test]
+    fn remembered_date_order_applies_when_opening() {
+        let mut store = Store::default();
+        store.set_by_date(true);
+        let mut a = App::new(FIT);
+        a.set_store(store);
+        a.run(Command::Open(path(2)));
+        a.run(Command::Listed(path(2), Ok(backwards(&path(2)))));
+        assert_eq!((order(&a)[0].clone(), a.current_path()), (path(8), Some(path(2).as_path())));
+        // Una carpeta se abre por la primera en ese orden.
+        let dir = PathBuf::from("C:\\f");
+        a.run(Command::Open(dir.clone()));
+        a.run(Command::Listed(dir.clone(), Ok(backwards(&dir.join("_")))));
+        assert_eq!(a.current_path(), Some(path(8).as_path()));
     }
 }

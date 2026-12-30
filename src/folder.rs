@@ -34,6 +34,8 @@ pub struct Folder {
     pub(crate) dir: PathBuf,
     /// Última modificación de la carpeta al leerla. Cambia al añadir, quitar o renombrar archivos.
     pub(crate) modified: u64,
+    /// De la más antigua a la más reciente, en lugar de por nombre.
+    pub(crate) by_date: bool,
 }
 
 pub fn is_supported(path: &Path) -> bool {
@@ -91,6 +93,16 @@ fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+fn by_name(entries: Vec<Entry>) -> Vec<Entry> {
+    let mut keyed: Vec<_> = entries.into_iter().map(|e| (wide(&e.path), e)).collect();
+    // Con algunos signos (², ½) el orden de Windows es incoherente y `sort_by` puede abortar.
+    let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| keyed.sort_by(|a, b| natural(&a.0, &b.0))));
+    if sorted.is_err() {
+        keyed.sort_by_cached_key(|(_, e)| e.path.to_string_lossy().to_lowercase());
+    }
+    keyed.into_iter().map(|(_, e)| e).collect()
+}
+
 impl Folder {
     /// Abre la carpeta de una foto, o una carpeta por su primera foto.
     pub fn open(file: &Path) -> io::Result<Folder> {
@@ -110,16 +122,27 @@ impl Folder {
         Ok(Folder { modified, ..Folder::from_entries(entries, &file) })
     }
 
+    /// Ordena por nombre.
     pub fn from_entries(entries: Vec<Entry>, current: &Path) -> Folder {
-        let mut keyed: Vec<_> = entries.into_iter().map(|e| (wide(&e.path), e)).collect();
-        // Con algunos signos (², ½) el orden de Windows es incoherente y `sort_by` puede abortar.
-        let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| keyed.sort_by(|a, b| natural(&a.0, &b.0))));
-        if sorted.is_err() {
-            keyed.sort_by_cached_key(|(_, e)| e.path.to_string_lossy().to_lowercase());
-        }
-        let entries: Vec<Entry> = keyed.into_iter().map(|(_, e)| e).collect();
+        let entries = by_name(entries);
         let index = entries.iter().position(|e| same_path(&e.path, current)).unwrap_or(0);
-        Folder { entries, index, dir: current.parent().unwrap_or(Path::new("")).to_path_buf(), modified: 0 }
+        Folder { entries, index, dir: current.parent().unwrap_or(Path::new("")).to_path_buf(), modified: 0, by_date: false }
+    }
+
+    /// Ordena por fecha o por nombre sin cambiar de foto.
+    pub fn arrange(&mut self, by_date: bool) {
+        if by_date == self.by_date {
+            return;
+        }
+        self.by_date = by_date;
+        let current = self.current().map(|e| e.path.clone());
+        // Las de la misma fecha quedan por nombre: ese es el orden anterior.
+        if by_date {
+            self.entries.sort_by_key(|e| e.modified);
+        } else {
+            self.entries = by_name(std::mem::take(&mut self.entries));
+        }
+        self.index = self.entries.iter().position(|e| Some(&e.path) == current.as_ref()).unwrap_or(0);
     }
 
     pub fn current(&self) -> Option<&Entry> {
@@ -140,7 +163,10 @@ impl Folder {
             return None;
         }
         let name = wide(&e.path);
-        let at = self.entries.partition_point(|o| natural(&wide(&o.path), &name).is_lt());
+        let at = self.entries.partition_point(|o| {
+            let date = if self.by_date { o.modified.cmp(&e.modified) } else { Order::Equal };
+            date.then_with(|| natural(&wide(&o.path), &name)).is_lt()
+        });
         if self.entries.get(at).is_some_and(|o| same_path(&o.path, &e.path)) {
             return Some(at);
         }
@@ -185,7 +211,9 @@ impl Folder {
         let before = self.entries.iter().take(self.index).rev();
         let keep = after.chain(before).map(|e| &e.path).find(|p| present.contains(p.as_path())).cloned();
         let keep = keep.unwrap_or_else(|| self.dir.join("_"));
+        let by_date = self.by_date;
         *self = Folder { modified, ..Folder::from_entries(fresh, &keep) };
+        self.arrange(by_date);
         Ok(())
     }
 }
@@ -404,5 +432,52 @@ mod tests {
         assert!(!has_changed(&f.dir, f.modified));
         // Una unidad desconectada no cuenta como cambio.
         assert!(!has_changed(&t.0.join("no"), f.modified));
+    }
+
+    /// Fotos con su fecha, en una carpeta que no existe.
+    fn dated(photos: &[(&str, u64)], current: &str) -> Folder {
+        let path = |n: &str| Path::new("C:\\f").join(n);
+        let all = photos.iter().map(|(n, d)| Entry { path: path(n), size: 1, modified: *d, cloud_only: false });
+        Folder::from_entries(all.collect(), &path(current))
+    }
+
+    #[test]
+    fn date_order_keeps_the_photo_and_breaks_ties_by_name() {
+        let mut f = dated(&[("a.jpg", 30), ("b10.jpg", 20), ("b2.jpg", 20), ("c.jpg", 10)], "a.jpg");
+        f.arrange(true);
+        assert_eq!((names(&f).join(" "), name(&f)), ("c.jpg b2.jpg b10.jpg a.jpg".into(), "a.jpg".into()));
+        f.arrange(false);
+        assert_eq!((names(&f).join(" "), name(&f)), ("a.jpg b2.jpg b10.jpg c.jpg".into(), "a.jpg".into()));
+        let mut empty = dated(&[], "a.jpg");
+        empty.arrange(true);
+        assert!(empty.current().is_none());
+    }
+
+    #[test]
+    fn taken_photo_goes_back_in_date_order() {
+        let mut f = dated(&[("a.jpg", 30), ("b.jpg", 20), ("c.jpg", 10)], "b.jpg");
+        f.arrange(true);
+        let e = f.take().unwrap();
+        assert_eq!(name(&f), "a.jpg", "sigue la siguiente en fecha");
+        assert_eq!(f.put_back(e.clone()), Some(1));
+        assert_eq!(f.put_back(e), Some(1), "no se duplica");
+        assert_eq!((names(&f).join(" "), name(&f)), ("c.jpg b.jpg a.jpg".into(), "a.jpg".into()));
+    }
+
+    #[test]
+    fn refresh_keeps_the_date_order() {
+        let t = TempDir::new();
+        let a = t.file("a.jpg");
+        let set = |p: &Path, secs| {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            fs::File::options().write(true).open(p).unwrap().set_modified(time).unwrap();
+        };
+        set(&a, 3_000_000);
+        set(&t.file("b.jpg"), 2_000_000);
+        let mut f = Folder::open(&a).unwrap();
+        f.arrange(true);
+        set(&t.file("c.jpg"), 1_000_000);
+        f.refresh().unwrap();
+        assert_eq!((names(&f).join(" "), name(&f)), ("c.jpg b.jpg a.jpg".into(), "a.jpg".into()));
     }
 }
