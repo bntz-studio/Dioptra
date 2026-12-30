@@ -168,3 +168,76 @@ fn fullscreen_from_maximized_covers_the_screen() {
     assert_eq!(full.0, full.1, "en pantalla completa todo es lienzo");
     assert_eq!(after, before, "al salir vuelve a estar maximizada");
 }
+
+/// Se abre una carpeta y, sin tocar la ventana, aparece una foto nueva.
+#[test]
+fn opens_a_folder_and_notices_new_photos() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN};
+
+    let dir = std::env::temp_dir().join(format!("dioptra-carpeta-{}", std::process::id()));
+    let photos = dir.join("fotos ñ");
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::write(photos.join("a.bmp"), bmp(300, 200)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dioptra"))
+        .env("LOCALAPPDATA", &dir)
+        .env("DIOPTRA_INSTANCIA", format!("carpeta-{}", std::process::id()))
+        .arg(&photos)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    let hwnd = window_of(child.id());
+    let title = || {
+        let mut buf = [0u16; 200];
+        // SAFETY: el búfer es local y se pasa con su tamaño.
+        let n = hwnd.map_or(0, |h| unsafe { GetWindowTextW(h, &mut buf) }) as usize;
+        String::from_utf16_lossy(&buf[..n])
+    };
+    let first = title();
+    std::fs::write(photos.join("b.bmp"), bmp(300, 200)).unwrap();
+    std::thread::sleep(Duration::from_millis(3200));
+    // SAFETY: solo se escribe a la ventana del proceso creado aquí.
+    let _ = unsafe { PostMessageW(hwnd, WM_KEYDOWN, WPARAM(0x27), LPARAM(0)) };
+    std::thread::sleep(Duration::from_millis(300));
+    let second = title();
+    let _ = (child.kill(), child.wait());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(first.starts_with("a.bmp"), "{first}");
+    assert!(second.starts_with("b.bmp"), "{second}");
+}
+
+/// La ventana maximizada empieza unos píxeles dentro de su rectángulo.
+#[test]
+fn whole_titlebar_drags_when_maximized() {
+    use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::HiDpi::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    // SAFETY: afecta solo a este hilo de prueba.
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let dir = std::env::temp_dir().join(format!("dioptra-barra-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.bmp"), bmp(300, 200)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dioptra"))
+        .env("LOCALAPPDATA", &dir)
+        .env("DIOPTRA_INSTANCIA", format!("barra-{}", std::process::id()))
+        .arg(dir.join("a.bmp"))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    // SAFETY: solo se consulta y maximiza la ventana del proceso creado aquí.
+    let hits = window_of(child.id()).map(|h| unsafe {
+        let _ = ShowWindowAsync(h, SW_MAXIMIZE);
+        std::thread::sleep(Duration::from_millis(400));
+        let bar = 32 * GetDpiForWindow(h) as i32 / 96;
+        [2, bar - 2, bar + 2].map(|y| {
+            let mut p = POINT { x: 300, y };
+            let _ = ClientToScreen(h, &mut p);
+            SendMessageW(h, WM_NCHITTEST, Some(WPARAM(0)), Some(LPARAM(((p.y << 16) | (p.x & 0xFFFF)) as isize))).0 as u32
+        })
+    });
+    let _ = (child.kill(), child.wait());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(hits, Some([HTCAPTION, HTCAPTION, HTCLIENT]));
+}

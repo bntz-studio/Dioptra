@@ -32,6 +32,8 @@ pub struct Folder {
     pub entries: Vec<Entry>,
     pub index: usize,
     pub(crate) dir: PathBuf,
+    /// Última modificación de la carpeta al leerla. Cambia al añadir, quitar o renombrar archivos.
+    pub(crate) modified: u64,
 }
 
 pub fn is_supported(path: &Path) -> bool {
@@ -61,6 +63,17 @@ fn entry(path: PathBuf, meta: &fs::Metadata) -> Entry {
     Entry { path, size: meta.len(), modified: meta.last_write_time(), cloud_only }
 }
 
+/// `true` si la carpeta ganó o perdió archivos desde `modified`. No la lee ni la deja abierta.
+pub fn has_changed(dir: &Path, modified: u64) -> bool {
+    let now = dir_time(dir);
+    now != 0 && now != modified
+}
+
+/// 0 si no se puede saber.
+fn dir_time(dir: &Path) -> u64 {
+    fs::metadata(dir).map_or(0, |m| m.last_write_time())
+}
+
 fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in fs::read_dir(dir)? {
@@ -79,18 +92,22 @@ fn list(dir: &Path) -> io::Result<Vec<Entry>> {
 }
 
 impl Folder {
+    /// Abre la carpeta de una foto, o una carpeta por su primera foto.
     pub fn open(file: &Path) -> io::Result<Folder> {
         let file = std::path::absolute(file)?;
         let meta = fs::metadata(&file)?;
         if meta.is_dir() {
-            return Err(io::ErrorKind::IsADirectory.into());
+            let modified = dir_time(&file);
+            return Ok(Folder { modified, ..Folder::from_entries(list(&file)?, &file.join("_")) });
         }
+        // Antes de listar: lo que llegue mientras tanto contará como cambio.
+        let modified = file.parent().map_or(0, dir_time);
         let mut entries = file.parent().map(list).transpose().unwrap_or_default().unwrap_or_default();
         // Un archivo elegido a mano se muestra aunque no esté en la lista.
         if !entries.iter().any(|e| same_path(&e.path, &file)) {
             entries.push(entry(file.clone(), &meta));
         }
-        Ok(Folder::from_entries(entries, &file))
+        Ok(Folder { modified, ..Folder::from_entries(entries, &file) })
     }
 
     pub fn from_entries(entries: Vec<Entry>, current: &Path) -> Folder {
@@ -102,7 +119,7 @@ impl Folder {
         }
         let entries: Vec<Entry> = keyed.into_iter().map(|(_, e)| e).collect();
         let index = entries.iter().position(|e| same_path(&e.path, current)).unwrap_or(0);
-        Folder { entries, index, dir: current.parent().unwrap_or(Path::new("")).to_path_buf() }
+        Folder { entries, index, dir: current.parent().unwrap_or(Path::new("")).to_path_buf(), modified: 0 }
     }
 
     pub fn current(&self) -> Option<&Entry> {
@@ -152,6 +169,7 @@ impl Folder {
 
     /// Vuelve a leer la carpeta. Si la foto actual ya no está, pasa a la vecina.
     pub fn refresh(&mut self) -> io::Result<()> {
+        let modified = dir_time(&self.dir);
         let mut fresh = match list(&self.dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             other => other?,
@@ -167,7 +185,7 @@ impl Folder {
         let before = self.entries.iter().take(self.index).rev();
         let keep = after.chain(before).map(|e| &e.path).find(|p| present.contains(p.as_path())).cloned();
         let keep = keep.unwrap_or_else(|| self.dir.join("_"));
-        *self = Folder::from_entries(fresh, &keep);
+        *self = Folder { modified, ..Folder::from_entries(fresh, &keep) };
         Ok(())
     }
 }
@@ -358,5 +376,33 @@ mod tests {
             assert_eq!(f.entries.len(), 300);
             assert_eq!(f.current().unwrap().path, current);
         }
+    }
+
+    #[test]
+    fn opens_a_whole_folder() {
+        let t = TempDir::new();
+        t.file("b10.jpg");
+        t.file("b2.jpg");
+        t.file("notas.txt");
+        let f = Folder::open(&t.0).unwrap();
+        assert_eq!((name(&f).as_str(), f.entries.len(), f.dir.as_path()), ("b2.jpg", 2, t.0.as_path()));
+        let empty = t.0.join("vacía");
+        fs::create_dir(&empty).unwrap();
+        assert!(Folder::open(&empty).unwrap().current().is_none());
+    }
+
+    #[test]
+    fn notices_new_files() {
+        let t = TempDir::new();
+        let a = t.file("a.jpg");
+        let mut f = Folder::open(&a).unwrap();
+        assert!(!has_changed(&f.dir, f.modified));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        t.file("b.jpg");
+        assert!(has_changed(&f.dir, f.modified));
+        f.refresh().unwrap();
+        assert!(!has_changed(&f.dir, f.modified));
+        // Una unidad desconectada no cuenta como cambio.
+        assert!(!has_changed(&t.0.join("no"), f.modified));
     }
 }

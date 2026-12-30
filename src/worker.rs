@@ -27,6 +27,8 @@ type Decoder = Arc<dyn Fn(&Key) -> Result<Picture, DecodeError> + Send + Sync>;
 struct State<K> {
     /// Última lista pedida.
     wanted: Vec<K>,
+    /// Cuántas de las primeras de `wanted` pueden tardar mucho.
+    slow_ok: usize,
     pending: Vec<K>,
     /// Trabajos lentos, para los hilos reservados a ellos.
     slow: Vec<K>,
@@ -86,7 +88,7 @@ impl<K: Clone + PartialEq + Send + 'static> Pool<K> {
         notify: impl Fn(K, Option<T>) + Send + Sync + 'static,
     ) -> Pool<K> {
         let (wanted, pending) = (Vec::new(), Vec::new());
-        let state = State { wanted, pending, slow: Vec::new(), running: Vec::new(), busy: 0, quit: false };
+        let state = State { wanted, slow_ok: 0, pending, slow: Vec::new(), running: Vec::new(), busy: 0, quit: false };
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
         let job = Arc::new((work, notify));
         for i in 0..normal + slow {
@@ -110,13 +112,25 @@ impl<K: Clone + PartialEq + Send + 'static> Pool<K> {
         !self.shared.1.wait_timeout_while(s, limit, unfinished).unwrap().1.timed_out()
     }
 
-    /// Reemplaza todo lo pendiente. Lo que ya está en marcha termina.
-    pub fn set_wanted(&self, keys: Vec<K>) {
+    /// Como `set_wanted`, pero solo las `slow_ok` primeras pueden descargarse de la nube.
+    pub fn set_wanted_limited(&self, keys: Vec<K>, slow_ok: usize) {
         let mut s = self.shared.0.lock().unwrap();
         s.pending = keys.iter().filter(|k| !s.running.contains(k)).cloned().collect();
         s.slow.clear();
+        s.slow_ok = slow_ok.min(keys.len());
         s.wanted = keys;
         self.shared.1.notify_all();
+    }
+
+    /// Añade un trabajo sin quitar los que esperan.
+    pub fn push(&self, key: K) {
+        self.shared.0.lock().unwrap().pending.push(key);
+        self.shared.1.notify_all();
+    }
+
+    /// Reemplaza todo lo pendiente. Lo que ya está en marcha termina.
+    pub fn set_wanted(&self, keys: Vec<K>) {
+        self.set_wanted_limited(keys, usize::MAX);
     }
 }
 
@@ -162,8 +176,8 @@ fn run<K: Clone + PartialEq, T>(
             let mut s = shared.0.lock().unwrap();
             s.running.retain(|k| *k != key);
             s.busy -= 1;
-            // Pudo dejar de hacer falta mientras se comprobaba.
-            if s.wanted.contains(&key) {
+            // Pudo dejar de hacer falta mientras se comprobaba, o ser una vecina que acaba de irse a la nube.
+            if s.wanted[..s.slow_ok].contains(&key) {
                 s.slow.push(key);
             }
             shared.1.notify_all();
@@ -300,5 +314,33 @@ mod tests {
         assert!(!pool.finish(Duration::from_millis(5)));
         assert!(pool.finish(WAIT));
         assert_eq!(*count.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn neighbors_freed_to_the_cloud_are_not_downloaded() {
+        let (tx, rx) = mpsc::channel();
+        // La 1 y la 2 resultan estar solo en la nube.
+        let pool = Pool::with_lanes(
+            1,
+            Arc::new(move |d| drop(tx.send(d))),
+            Arc::new(|_: &Key| Ok(pic())),
+            |k| *k == key(1) || *k == key(2),
+        );
+        pool.set_wanted_limited(vec![key(1), key(2), key(3)], 1);
+        assert!(pool.finish(WAIT));
+        let mut got: Vec<_> = rx.try_iter().map(|d| d.key.path).collect();
+        got.sort();
+        assert_eq!(got, [key(1).path, key(3).path], "solo se descarga la que se está viendo");
+        pool.set_wanted_limited(vec![key(2)], 1);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap().key, key(2));
+    }
+
+    #[test]
+    fn pushed_jobs_all_run_in_order() {
+        let (tx, rx) = mpsc::channel();
+        let pool = Pool::start(1, false, |_: &u8| std::thread::sleep(Duration::from_millis(30)), move |k, _| tx.send(k).unwrap());
+        [1, 2, 3].into_iter().for_each(|k| pool.push(k));
+        assert!(pool.finish(WAIT));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2, 3]);
     }
 }

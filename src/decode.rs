@@ -230,10 +230,7 @@ fn decode_from<R: Read + Seek>(mut r: R, ext: &str, detail: Detail, max_side: u3
     r.seek(SeekFrom::Start(0)).map_err(io)?;
     r.read_to_end(&mut bytes).map_err(io)?;
     // Los códecs HEIF, AVIF y RAW de Windows ya entregan la imagen orientada.
-    let (orientation, adobe) = match ext.as_str() {
-        "jpg" | "jpeg" | "jfif" | "jpe" | "tif" | "tiff" | "png" | "webp" => exif_hints(&bytes),
-        _ => (1, false),
-    };
+    let (orientation, adobe) = if needs_orientation(&bytes, &ext) { exif_hints(&bytes) } else { (1, false) };
     let mut pic = wic(&bytes, orientation, detail, max_side)?;
     if adobe && pic.color == ColorSource::Srgb {
         pic.color = ColorSource::AdobeRgb;
@@ -312,6 +309,15 @@ pub mod sample {
     }
 }
 
+/// El códec de Windows entrega la imagen sin girar y hay que aplicar la orientación.
+fn needs_orientation(bytes: &[u8], ext: &str) -> bool {
+    // La extensión puede mentir: HEIC y AVIF empiezan por `ftyp`, y Windows ya los gira.
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return false;
+    }
+    bytes.starts_with(&[0xFF, 0xD8]) || matches!(ext, "jpg" | "jpeg" | "jfif" | "jpe" | "tif" | "tiff" | "png" | "webp")
+}
+
 #[cfg(test)]
 mod tests {
     use super::sample::{encode, with_orientation};
@@ -382,6 +388,16 @@ mod tests {
             assert_eq!((p.full_w, p.full_h), size);
             assert!(near(at(&p, red.0, red.1), RED) && near(at(&p, blue.0, blue.1), BLUE), "orientación {o}");
         }
+    }
+
+    #[test]
+    fn orientation_depends_on_the_content() {
+        let heic = b"\0\0\0\x18ftypheic\0\0\0\0";
+        assert!(!needs_orientation(heic, "jpg"), "HEIC renombrado: Windows ya lo gira");
+        assert!(!needs_orientation(heic, "heic"));
+        assert!(needs_orientation(b"\xFF\xD8\xFF\xE1", "heic"), "JPEG renombrado");
+        assert!(needs_orientation(b"\xFF\xD8\xFF\xE1", "jfif"));
+        assert!(needs_orientation(b"II*\0", "tif") && !needs_orientation(b"II*\0", "nef"));
     }
 
     #[test]

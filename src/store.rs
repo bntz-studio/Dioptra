@@ -25,8 +25,8 @@ pub struct Store {
     /// El archivo existe pero no se pudo leer: escribirlo borraría lo guardado.
     unreadable: bool,
     version: u64,
-    /// Última versión escrita, compartida entre copias.
-    saved: Arc<Mutex<u64>>,
+    /// Última versión escrita y sus datos, compartidos entre copias.
+    saved: Arc<Mutex<(u64, Data)>>,
 }
 
 impl PartialEq for Store {
@@ -55,7 +55,10 @@ impl Store {
         let mut s = Store::default();
         match std::fs::read(&file) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(data) => s.data = data,
+                Ok(data) => {
+                    s.data = data;
+                    s.saved = Arc::new(Mutex::new((0, s.data.clone())));
+                }
                 // Se aparta en lugar de perderlo.
                 Err(_) => s.unreadable = std::fs::rename(&file, with_suffix(&file, ".bak")).is_err(),
             },
@@ -126,7 +129,7 @@ impl Store {
     pub fn save(&self) -> io::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
         let mut saved = self.saved.lock().unwrap();
-        if self.version <= *saved {
+        if self.version <= saved.0 {
             return Ok(());
         }
         if self.unreadable {
@@ -135,15 +138,37 @@ impl Store {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // Otro visor pudo guardar entretanto: solo se aplica lo que cambió en este.
+        let data = match std::fs::read(file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_or(self.data.clone(), |disk| merge(disk, &saved.1, &self.data)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.data.clone(),
+            Err(e) => return Err(e),
+        };
         let temp = with_suffix(file, ".tmp");
         let mut f = std::fs::File::create(&temp)?;
-        f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
+        f.write_all(&serde_json::to_vec_pretty(&data)?)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&temp, file)?;
-        *saved = self.version;
+        *saved = (self.version, self.data.clone());
         Ok(())
     }
+}
+
+/// Aplica a `disk` lo que cambió entre `base` y `mine`.
+fn merge(mut disk: Data, base: &Data, mine: &Data) -> Data {
+    disk.favorites.retain(|k| mine.favorites.contains(k) || !base.favorites.contains(k));
+    disk.favorites.extend(mine.favorites.difference(&base.favorites).cloned());
+    disk.rotations.retain(|k, _| mine.rotations.contains_key(k) || !base.rotations.contains_key(k));
+    let turned = mine.rotations.iter().filter(|(k, t)| base.rotations.get(*k) != Some(t));
+    disk.rotations.extend(turned.map(|(k, t)| (k.clone(), *t)));
+    if mine.info != base.info {
+        disk.info = mine.info;
+    }
+    if mine.strip != base.strip {
+        disk.strip = mine.strip;
+    }
+    disk
 }
 
 #[cfg(test)]
@@ -283,5 +308,29 @@ mod tests {
         s.rotate(A.as_ref());
         s.forget(A.as_ref());
         assert_eq!(s.data, Data::default());
+    }
+
+    #[test]
+    fn two_viewers_keep_each_others_favorites() {
+        let t = Temp::new("two");
+        let mut first = Store::load(t.file());
+        first.toggle_favorite("C:/a.jpg".as_ref());
+        first.toggle_favorite("C:/quitar.jpg".as_ref());
+        first.save().unwrap();
+        let mut second = Store::load(t.file());
+        second.toggle_favorite("C:/b.jpg".as_ref());
+        second.toggle_favorite("C:/quitar.jpg".as_ref());
+        second.rotate("C:/b.jpg".as_ref());
+        second.set_strip_visible(true);
+        second.save().unwrap();
+        first.toggle_favorite("C:/c.jpg".as_ref());
+        first.save().unwrap();
+        first.set_info_visible(true);
+        first.save().unwrap();
+        let s = Store::load(t.file());
+        let star = |p: &str| s.favorite(p.as_ref());
+        assert!(star("C:/a.jpg") && star("C:/b.jpg") && star("C:/c.jpg"));
+        assert!(!star("C:/quitar.jpg"), "la quitó el segundo");
+        assert_eq!((s.rotation("C:/b.jpg".as_ref()), s.strip_visible(), s.info_visible()), (1, true, true));
     }
 }

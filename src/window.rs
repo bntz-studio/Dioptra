@@ -28,7 +28,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::app::{App, Canvas, Command, Effect, Point};
 use crate::color::{self, Screen};
 use crate::decode::{Detail, Picture};
-use crate::folder::{EXTENSIONS, Entry, Folder};
+use crate::folder::{EXTENSIONS, Entry, Folder, has_changed};
 use crate::instance;
 use crate::metadata::{self, Info};
 use crate::overlay::{Overlay, Thumb};
@@ -46,6 +46,9 @@ const TIMER_CLOUD: usize = 1;
 const TIMER_BENCH: usize = 2;
 const TIMER_UI: usize = 3;
 const TIMER_NOTICE: usize = 4;
+const TIMER_WATCH: usize = 5;
+/// Cada cuánto se mira si la carpeta cambió. No se deja abierta, para poder expulsar una tarjeta o un disco.
+const WATCH_MS: u32 = 2000;
 const CLOUD_WAIT_MS: u32 = 500;
 const BENCH_STEPS: usize = 10;
 /// Datos del panel mientras no se sabe cuántos tiene la foto.
@@ -66,6 +69,8 @@ enum Event {
     Thumb(Entry, Option<Arc<Picture>>),
     Recycled(PathBuf, std::result::Result<(), RecycleError>),
     Reply(Reply),
+    /// La carpeta ganó o perdió archivos.
+    Changed,
 }
 
 #[derive(Clone)]
@@ -110,6 +115,8 @@ struct Viewer {
     pool: Pool,
     info: Pool<InfoJob>,
     saver: Pool<Store>,
+    /// Comprueba si cambió una carpeta desde una fecha.
+    watcher: Pool<(PathBuf, u64)>,
     /// Un solo hilo: lo último que se copia es lo que queda.
     actions: Pool<(Action, PathBuf, u8)>,
     /// Hilos que mueven o copian archivos. Se esperan antes de salir.
@@ -248,7 +255,12 @@ fn send(hwnd: HWND, cmd: Command) {
 fn perform(hwnd: HWND, effects: Vec<Effect>) {
     for effect in effects {
         match effect {
-            Effect::SetWanted(keys) => drop(with(hwnd, |v| v.pool.set_wanted(keys))),
+            Effect::SetWanted(keys) => drop(with(hwnd, |v| {
+                // Solo la foto actual puede descargarse de la nube.
+                let current = v.app.current_path();
+                let main = keys.iter().take_while(|k| Some(k.path.as_path()) == current).count();
+                v.pool.set_wanted_limited(keys, main);
+            })),
             Effect::List(path) => {
                 let Some(mail) = with(hwnd, |v| v.mail.clone()) else { continue };
                 std::thread::spawn(move || {
@@ -274,7 +286,7 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
             Effect::Inspect(path, pic) => drop(with(hwnd, |v| v.info.set_wanted(vec![InfoJob { path, pic }]))),
             Effect::Save => drop(with(hwnd, |v| v.saver.set_wanted(vec![v.app.store.clone()]))),
             Effect::Do(action, path, turns) => {
-                with(hwnd, |v| v.actions.set_wanted(vec![(action, path, turns)]));
+                with(hwnd, |v| v.actions.push((action, path, turns)));
             }
             Effect::Recycle(path) => drop(with(hwnd, |v| {
                 let mail = v.mail.clone();
@@ -618,6 +630,25 @@ fn bench_tick(hwnd: HWND) {
     }
 }
 
+/// Mira si la carpeta cambió, en otro hilo.
+fn watch(hwnd: HWND) {
+    // SAFETY: consulta sin efectos.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    let broken = with(hwnd, |v| {
+        // Una foto a medio copiar se vuelve a intentar cuando el archivo cambie.
+        let broken = matches!(v.app.canvas, Canvas::Message(_));
+        if let Some(f) = v.app.folder.as_ref().filter(|_| !broken) {
+            v.watcher.set_wanted(vec![(f.dir.clone(), f.modified)]);
+        }
+        broken
+    });
+    if broken == Some(true) {
+        send(hwnd, Command::Recheck);
+    }
+}
+
 fn drain(hwnd: HWND) {
     while let Some(Ok(event)) = with(hwnd, |v| v.inbox.try_recv()) {
         match event {
@@ -627,6 +658,7 @@ fn drain(hwnd: HWND) {
                 }
             }
             Event::Listed(p, r) => send(hwnd, Command::Listed(p, r)),
+            Event::Changed => send(hwnd, Command::Recheck),
             Event::Refreshed(f) => send(hwnd, Command::Refreshed(f)),
             Event::Info(p, i) => {
                 if let Some(effects) = with(hwnd, |v| v.app.on_info(p, *i)) {
@@ -747,7 +779,7 @@ fn hit_test(hwnd: HWND, l: LPARAM) -> u32 {
             }
         }
     }
-    let p = ((x - r.left) as f32, (y - r.top) as f32);
+    let p = to_client(hwnd, l);
     let (win, s) = (client_size(hwnd), scale(hwnd));
     with(hwnd, |v| {
         let l = v.layout(win, s);
@@ -906,6 +938,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         send(hwnd, Command::Expire(Instant::now()));
                     }
                     TIMER_BENCH => bench_tick(hwnd),
+                    TIMER_WATCH => watch(hwnd),
                     _ => {}
                 }
                 return LRESULT(0);
@@ -1038,6 +1071,17 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             Some(dir) => Store::load(dir.join("dioptra.json")),
             None => Store::default(),
         });
+        let to = mail.clone();
+        let watcher = Pool::start(
+            1,
+            true,
+            |(dir, modified): &(PathBuf, u64)| has_changed(dir, *modified),
+            move |_, changed| {
+                if changed == Some(true) {
+                    to.send(Event::Changed);
+                }
+            },
+        );
         let saver = Pool::start(1, false, |s: &Store| s.save().is_ok(), |_, _| {});
         let to = mail.clone();
         let actions = Pool::start(
@@ -1095,9 +1139,12 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         )?;
         // Se lee mientras se crea la ventana y se decodifica la foto.
         app.set_store(store.join().unwrap_or_default());
+        if !bench {
+            SetTimer(Some(hwnd), TIMER_WATCH, WATCH_MS, None);
+        }
         let bench = bench.then(Bench::default);
         let mail_hwnd = mail.hwnd.clone();
-        let viewer = Box::new(RefCell::new(Viewer { app, pool, info, saver, actions, recycling: Vec::new(), thumbs: Thumbs::default(), thumb_pool, thumbs_asked: Vec::new(), screen: None, monitor, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
+        let viewer = Box::new(RefCell::new(Viewer { app, pool, info, saver, watcher, actions, recycling: Vec::new(), thumbs: Thumbs::default(), thumb_pool, thumbs_asked: Vec::new(), screen: None, monitor, mail, inbox, renderer: None, waiting: None, ui: Ui::new(Instant::now()), ui_timer: false, tracking: false, started: false, drag: None, placement: None, bench }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *viewer as isize);
         mail_hwnd.store(hwnd.0 as isize, Ordering::Release);
 

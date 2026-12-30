@@ -227,14 +227,21 @@ impl App {
                     return Vec::new();
                 }
                 // Si falla, la decodificación ya informa del problema.
-                let Ok(mut folder) = result else { return Vec::new() };
+                let Ok(mut folder) = result else { return vec![Effect::Redraw] };
                 self.hide_deleted(&mut folder);
                 self.opening = None;
                 self.accepted = folder.current().map(|e| e.path.clone());
                 let hidden = folder.current().is_none_or(|e| !same_path(&e.path, &path));
                 self.folder = Some(folder);
-                // La foto abierta se está yendo a la Papelera: se muestra su vecina.
-                if hidden { self.show() } else { self.request() }
+                // Se abrió una carpeta, o la foto se está yendo a la Papelera: se muestra la que toca.
+                if hidden {
+                    return self.show();
+                }
+                let mut effects = self.request();
+                if matches!(self.canvas, Canvas::Message(_)) {
+                    effects.push(Effect::Redraw);
+                }
+                effects
             }
             Command::Recheck if self.folder.is_some() => vec![Effect::Refresh],
             Command::Recheck => Vec::new(),
@@ -589,6 +596,7 @@ impl App {
         let index = before.as_ref().and_then(|p| fresh.entries.iter().position(|e| same_path(&e.path, p)));
         let same = index.is_some();
         let fallback = fresh.index;
+        let listed = old.entries != fresh.entries;
         self.folder = Some(Folder { index: index.unwrap_or(fallback), ..fresh });
         let message = matches!(self.canvas, Canvas::Message(_));
         if !same || edited && message {
@@ -598,7 +606,12 @@ impl App {
             self.stale = true;
             self.asked = None;
         }
-        if message { vec![Effect::Redraw] } else { self.request() }
+        let mut effects = if message { Vec::new() } else { self.request() };
+        // El contador, la tira y el título dependen de la lista.
+        if message || listed {
+            effects.push(Effect::Redraw);
+        }
+        effects
     }
 
     /// Muestra la foto actual, o el estado de espera si aún no está lista.
@@ -721,7 +734,8 @@ impl App {
                     DecodeError::Unsupported => text::UNSUPPORTED,
                     DecodeError::Corrupt => text::CORRUPT,
                 });
-                let mut effects = vec![Effect::Redraw];
+                // Al abrir una carpeta esto falla siempre: se espera a saber qué contiene.
+                let mut effects = if self.opening.is_some() { Vec::new() } else { vec![Effect::Redraw] };
                 if e == DecodeError::Missing && self.folder.is_some() {
                     effects.push(Effect::Refresh);
                 }
@@ -1562,5 +1576,38 @@ mod tests {
         let mut none = starred(3, &[]);
         none.run(Command::CopyFavorites(now));
         assert_eq!(none.notice(), Some((text::NO_FAVORITES, false)));
+    }
+
+    #[test]
+    fn opening_a_folder_shows_its_first_photo() {
+        let mut a = App::new(FIT);
+        let dir = PathBuf::from("C:\\f");
+        a.run(Command::Open(dir.clone()));
+        // Leer una carpeta como foto falla enseguida: aún no hay que mostrar el error.
+        let e = a.on_done(Done { key: Key { path: dir.clone(), detail: FIT }, result: Err(DecodeError::Corrupt) });
+        assert_eq!(e, []);
+        let e = a.run(Command::Listed(dir, Ok(folder(0..9, 0, &[]))));
+        assert_eq!((wants(&e)[0].clone(), a.current_path()), (key(0), Some(path(0).as_path())));
+        a.on_done(done(0));
+        assert_eq!(shown(&a), Some(0));
+    }
+
+    #[test]
+    fn a_bad_photo_is_reported_once_its_folder_is_known() {
+        for listing in [Ok(folder(0..9, 3, &[])), Err(io::ErrorKind::PermissionDenied.into())] {
+            let mut a = App::new(FIT);
+            a.run(Command::Open(path(3)));
+            a.on_done(Done { key: key(3), result: Err(DecodeError::Corrupt) });
+            assert!(a.run(Command::Listed(path(3), listing)).contains(&Effect::Redraw));
+            assert_eq!(message(&a), Some(text::CORRUPT));
+        }
+    }
+
+    #[test]
+    fn new_photos_update_the_counter() {
+        let mut a = app(3, &[]);
+        assert!(!a.run(Command::Refreshed(folder(0..9, 3, &[]))).contains(&Effect::Redraw));
+        assert!(a.run(Command::Refreshed(folder(0..12, 3, &[]))).contains(&Effect::Redraw));
+        assert_eq!(names(&a).len(), 12);
     }
 }
