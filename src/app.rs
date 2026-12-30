@@ -16,6 +16,8 @@ use crate::view::View;
 use crate::worker::Done;
 
 const CACHE_BYTES: usize = 64 << 20;
+/// Las fotos mayores no se conservan completas al dejarlas (unos 240 MB).
+const KEEP_PIXELS: u64 = 60_000_000;
 const ZOOM_TIME: Duration = Duration::from_millis(120);
 pub const UNDO_TIME: Duration = Duration::from_secs(6);
 const NOTICE_TIME: Duration = Duration::from_secs(4);
@@ -132,6 +134,10 @@ pub struct App {
     asked: Option<PathBuf>,
     win: Point,
     zooming: Option<Zooming>,
+    /// Zoom y parte de la foto que se llevan a la siguiente.
+    carried: Option<(f32, Point)>,
+    /// Última foto que se dejó ampliada: se conserva completa para volver a ella al instante.
+    last: Option<PathBuf>,
     /// Clave de la foto que está en el lienzo.
     shown: Option<Key>,
     fit: Detail,
@@ -166,6 +172,8 @@ impl App {
             asked: None,
             win: (1.0, 1.0),
             zooming: None,
+            carried: None,
+            last: None,
             shown: None,
             fit,
             cache: Cache::new(CACHE_BYTES),
@@ -215,6 +223,8 @@ impl App {
                 self.canvas = Canvas::Loading;
                 self.shown = None;
                 self.zooming = None;
+                self.carried = None;
+                self.last = None;
                 self.asked = None;
                 self.info = None;
                 self.accepted = Some(path.clone());
@@ -530,7 +540,27 @@ impl App {
         if !same {
             self.zooming = None;
             self.refit();
+            if let (Some((zoom, part)), Some(img)) = (self.carried.take(), self.photo_size()) {
+                self.view = View::carried(zoom, part, img, self.win);
+            }
         }
+        // La versión completa puede estar guardada de antes.
+        let full = self.shown.as_ref().filter(|k| k.detail != Detail::Full && self.needs_full());
+        let full = full.map(|k| Key { path: k.path.clone(), detail: Detail::Full });
+        if let Some((k, p)) = full.and_then(|k| self.cache.get(&k).map(|p| (k, p))) {
+            self.shown = Some(k);
+            self.canvas = Canvas::Photo(p);
+        }
+    }
+
+    /// Recuerda el zoom de la foto que se deja. Si aún estaba cargando, vale el de la anterior.
+    fn carry(&mut self) {
+        let (Some(img), Some(k)) = (self.photo_size(), &self.shown) else { return };
+        let zoom = self.zoom_target();
+        let zoomed = zoom > View::fit_zoom(img, self.win);
+        let c = self.view.center;
+        self.last = (zoomed && img.0 as u64 * img.1 as u64 <= KEEP_PIXELS).then(|| k.path.clone());
+        self.carried = zoomed.then_some((zoom, (c.0 / img.0 as f32, c.1 / img.1 as f32)));
     }
 
     /// El zoom necesita más píxeles de los cargados, o ya se está mostrando la foto completa.
@@ -616,6 +646,7 @@ impl App {
 
     /// Muestra la foto actual, o el estado de espera si aún no está lista.
     fn show(&mut self) -> Vec<Effect> {
+        self.carry();
         self.stale = false;
         self.accepted = None;
         let Some(entry) = self.folder.as_ref().and_then(|f| f.current()) else {
@@ -648,6 +679,13 @@ impl App {
     }
 
     fn wanted(&self) -> Vec<Key> {
+        let mut keys = self.needed();
+        let zoomed = self.carried.is_some() || self.needs_full();
+        keys.extend(self.last.iter().filter(|_| zoomed).map(|p| Key { path: p.clone(), detail: Detail::Full }));
+        keys
+    }
+
+    fn needed(&self) -> Vec<Key> {
         match (&self.opening, &self.folder) {
             (Some(p), _) => {
                 let mut keys = vec![Key { path: p.clone(), detail: self.fit_for(p) }];
@@ -665,8 +703,9 @@ impl App {
     fn request(&mut self) -> Vec<Effect> {
         let waiting = self.folder.as_ref().and_then(|f| f.current()).filter(|e| e.cloud_only);
         let waiting = waiting.map(|e| e.path.clone()).filter(|p| self.accepted.as_ref() != Some(p));
-        let mut keys = self.wanted();
-        self.cache.trim(&keys);
+        // La última completa se conserva, pero no se vuelve a pedir.
+        self.cache.trim(&self.wanted());
+        let mut keys = self.needed();
         keys.retain(|k| Some(&k.path) != waiting.as_ref() && self.cache.get(k).is_none());
         vec![Effect::SetWanted(keys)]
     }
@@ -722,7 +761,10 @@ impl App {
                     return Vec::new();
                 }
                 self.place(done.key, pic);
-                let mut effects = vec![Effect::Redraw];
+                // Con el zoom que trae de la anterior pueden faltarle píxeles.
+                let blurry = self.shown.as_ref().is_some_and(|k| k.detail != Detail::Full) && self.needs_full();
+                let mut effects = if blurry { self.request() } else { Vec::new() };
+                effects.push(Effect::Redraw);
                 effects.extend(self.inspect());
                 effects
             }
@@ -1026,12 +1068,61 @@ mod tests {
         assert!(!wants(&a.run(Command::ZoomTo(4.0))).contains(&full_key(3)));
     }
 
-    #[test]
-    fn next_photo_resets_to_fit_and_frees_full_size() {
+    /// Foto 3 al 100 %, movida y con todos sus píxeles.
+    fn zoomed() -> App {
         let mut a = zoomable();
         a.run(Command::ZoomTo(1.0));
         settle(&mut a);
+        a.run(Command::Pan((700.0, -300.0)));
         a.on_done(Done { key: full_key(3), result: Ok(photo(6000, 6000)) });
+        a
+    }
+
+    #[test]
+    fn zoom_and_position_carry_over_to_compare_photos() {
+        let mut a = zoomed();
+        let view = a.view.clone();
+        a.on_done(Done { key: key(4), result: Ok(photo(6000, 1500)) });
+        let e = a.run(Command::Next);
+        assert_eq!(a.view, view);
+        assert_eq!(wants(&e)[0], full_key(4), "hacen falta todos sus píxeles");
+        a.on_done(Done { key: full_key(4), result: Ok(photo(6000, 6000)) });
+        assert_eq!((shown(&a), &a.view), (Some(6000), &view));
+        // Volver a la anterior es inmediato y nítido.
+        a.run(Command::Prev);
+        assert_eq!((shown(&a), a.current_path(), &a.view), (Some(6000), Some(path(3).as_path()), &view));
+    }
+
+    #[test]
+    fn zoom_carries_over_while_the_photo_loads() {
+        let mut a = zoomed();
+        let view = a.view.clone();
+        a.run(Command::Next);
+        a.run(Command::Next);
+        assert!(matches!(a.canvas, Canvas::Loading));
+        let e = a.on_done(Done { key: key(5), result: Ok(photo(6000, 1500)) });
+        assert_eq!((&a.view, wants(&e).first()), (&view, Some(&full_key(5))));
+    }
+
+    #[test]
+    fn zoom_carries_over_to_other_sizes() {
+        let mut a = zoomed();
+        let part = a.view.center.0 / 6000.0;
+        a.on_done(Done { key: key(4), result: Ok(photo(3000, 1500)) });
+        a.run(Command::Next);
+        assert_eq!(a.view.zoom, 1.0);
+        assert!((a.view.center.0 / 3000.0 - part).abs() < 0.01, "la misma parte de la foto");
+        // Cabe entera: no hay nada que ampliar.
+        a.on_done(Done { key: key(5), result: Ok(photo(900, 900)) });
+        a.run(Command::Next);
+        assert!(a.view.fit);
+    }
+
+    #[test]
+    fn fitted_photos_stay_fitted_and_free_full_size() {
+        let mut a = zoomed();
+        a.run(Command::Fit);
+        settle(&mut a);
         a.on_done(Done { key: key(4), result: Ok(photo(3000, 1500)) });
         a.run(Command::Next);
         assert_eq!((a.view.zoom, a.view.fit), (0.5, true));
@@ -1041,13 +1132,33 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_full_size_photo_is_kept() {
+        let mut a = zoomed();
+        for i in [4, 5] {
+            a.on_done(Done { key: key(i), result: Ok(photo(6000, 1500)) });
+            a.run(Command::Next);
+            a.on_done(Done { key: full_key(i), result: Ok(photo(6000, 6000)) });
+        }
+        let kept = [3, 4, 5].map(|i| a.cache.get(&full_key(i)).is_some());
+        assert_eq!(kept, [false, true, true]);
+    }
+
+    #[test]
+    fn opening_another_photo_starts_fitted() {
+        let mut a = zoomed();
+        a.run(Command::Open(path(7)));
+        a.on_done(Done { key: key(7), result: Ok(photo(6000, 1500)) });
+        assert!(a.view.fit);
+    }
+
+    #[test]
     fn navigating_stops_the_zoom_animation() {
         let mut a = zoomable();
         a.on_done(Done { key: key(4), result: Ok(photo(3000, 1500)) });
         a.run(Command::ZoomTo(1.0));
         a.run(Command::Next);
         assert!(!a.tick(Instant::now()));
-        assert_eq!(a.view.zoom, 0.5);
+        assert_eq!(a.view.zoom, 1.0, "el zoom al que iba");
     }
 
     #[test]

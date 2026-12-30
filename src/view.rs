@@ -51,6 +51,16 @@ impl View {
         self.keep_inside(img, win);
     }
 
+    /// Zoom y parte de la foto (de 0 a 1) traídos de otra.
+    pub fn carried(zoom: f32, part: Point, img: Size, win: Point) -> View {
+        let mut v = View::fitted(img, win);
+        if zoom > v.zoom {
+            v = View { zoom, center: (part.0 * img.0 as f32, part.1 * img.1 as f32), fit: false };
+            v.keep_inside(img, win);
+        }
+        v
+    }
+
     pub fn zoom_at(&mut self, factor: f32, cursor: Point, img: Size, win: Point) {
         self.set_zoom(self.zoom * factor, cursor, img, win);
     }

@@ -90,6 +90,8 @@ pub struct Parts {
     pub fullscreen: bool,
     /// Foto actual y total.
     pub strip: Option<(usize, usize)>,
+    /// Cuánto se desplazó la tira desde su sitio.
+    pub scroll: f32,
     /// Líneas del panel de información.
     pub panel: Option<usize>,
     pub menu: Option<Menu>,
@@ -108,7 +110,7 @@ pub fn compose(win: Point, scale: f32, p: &Parts) -> Layout {
         _ => p.photo,
     });
     if let Some((index, count)) = p.strip {
-        l.add_strip(index, count, scale);
+        l.add_strip(index, count, p.scroll, scale);
     }
     if let Some((chars, undo)) = p.toast {
         l.add_toast(chars, undo, scale);
@@ -145,6 +147,8 @@ pub struct Layout {
 pub struct Strip {
     pub rect: Rect,
     pub thumbs: Vec<(usize, Rect)>,
+    /// Desplazamiento hasta la primera y la última foto.
+    pub limits: (f32, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -264,16 +268,23 @@ impl Layout {
     }
 
     /// Añade la tira de miniaturas abajo y sube el resto. Va antes que el panel y el menú.
-    pub fn add_strip(&mut self, index: usize, count: usize, scale: f32) {
+    pub fn add_strip(&mut self, index: usize, count: usize, scroll: f32, scale: f32) {
         let px = |v: f32| (v * scale).round();
         let bottom = self.dock.y + self.dock.h + px(16.0);
         let rect = Rect { x: 0.0, y: bottom - px(STRIP), w: self.titlebar.w, h: px(STRIP) };
         let (side, pitch) = (px(56.0), px(62.0));
         let range = strip_range(index, count, rect.w - px(16.0), pitch);
         let left = ((rect.w - pitch * range.len() as f32 + pitch - side) / 2.0).round();
-        let first = range.start;
+        // Posición de la primera foto de la carpeta, quizá muy a la izquierda.
+        let limits = (-pitch * range.start as f32, pitch * (count - range.end) as f32);
+        let origin = left + limits.0 - scroll.clamp(limits.0, limits.1).round();
         let y = rect.y + px(8.0);
-        let thumbs = range.map(|i| (i, Rect { x: left + pitch * (i - first) as f32, y, w: side, h: side })).collect();
+        // También las que asoman por los lados.
+        let from = ((-side - origin) / pitch).floor().max(-1.0) as isize + 1;
+        let thumbs = (from.max(0) as usize..count)
+            .map(|i| (i, Rect { x: origin + pitch * i as f32, y, w: side, h: side }))
+            .take_while(|(_, r)| r.x < rect.w)
+            .collect();
 
         let up = px(STRIP - 8.0);
         let dock = self.dock;
@@ -284,7 +295,7 @@ impl Layout {
                 r.y -= (up / 2.0).round();
             }
         }
-        self.strip = Some(Strip { rect, thumbs });
+        self.strip = Some(Strip { rect, thumbs, limits });
     }
 
     /// Añade un aviso centrado sobre la barra inferior. Va antes que el panel.
@@ -423,6 +434,8 @@ pub struct Ui {
     pub menu: Option<Menu>,
     /// La tira apareció al acercar el ratón al borde inferior.
     pub peek: bool,
+    /// Foto que se veía al desplazar la tira y cuánto se desplazó.
+    scroll: (usize, f32),
     /// Flechas anterior y siguiente.
     arrows: [Arrow; 2],
     pressed: Option<Hit>,
@@ -431,7 +444,7 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(now: Instant) -> Ui {
-        Ui { fader: Fader::new(now), hover: None, menu: None, peek: false, arrows: [Arrow { near: false, from: 0.0, since: now }; 2], pressed: None, mouse: None }
+        Ui { fader: Fader::new(now), hover: None, menu: None, peek: false, scroll: (0, 0.0), arrows: [Arrow { near: false, from: 0.0, since: now }; 2], pressed: None, mouse: None }
     }
 
     /// Opacidad de las flechas anterior y siguiente, aparte de la de los demás controles.
@@ -488,6 +501,25 @@ impl Ui {
         let height = if self.peek { STRIP } else { EDGE };
         let peek = p.1 >= win.1 - height * scale;
         std::mem::replace(&mut self.peek, peek) != peek
+    }
+
+    /// Desplazamiento de la tira. Al cambiar de foto vuelve a su sitio.
+    pub fn strip_scroll(&self, index: usize) -> f32 {
+        if self.scroll.0 == index { self.scroll.1 } else { 0.0 }
+    }
+
+    /// Desplaza la tira sin pasar de los extremos. Devuelve `true` si se movió.
+    pub fn scroll_strip(&mut self, by: f32, index: usize, l: &Layout) -> bool {
+        let Some(strip) = &l.strip else { return false };
+        let before = self.strip_scroll(index);
+        let after = (before + by).clamp(strip.limits.0, strip.limits.1);
+        self.scroll = (index, after);
+        after != before
+    }
+
+    /// Lo que hay bajo el ratón cambió sin que se moviera.
+    pub fn rehover(&mut self, l: &Layout) {
+        self.hover = self.mouse.and_then(|p| l.hit(p));
     }
 
     /// El ratón salió de la ventana. Devuelve `true` si hay que redibujar.
@@ -673,7 +705,7 @@ mod tests {
             for s in [1.0, 1.5, 2.0] {
                 let size = (win.0 * s, win.1 * s);
                 let mut l = layout(size, s);
-                l.add_strip(3000, 6000, s);
+                l.add_strip(3000, 6000, 0.0, s);
                 l.add_panel(7, s);
                 let strip = l.strip.clone().unwrap();
                 assert_eq!(strip.rect.y + strip.rect.h, size.1);
@@ -687,7 +719,7 @@ mod tests {
                 assert!(l.dock.contains(center(of(Control::ZoomMenu))));
                 assert!(strip.thumbs.iter().any(|(i, _)| *i == 3000));
                 for (i, (_, r)) in strip.thumbs.iter().enumerate() {
-                    assert!(r.x >= 0.0 && r.x + r.w <= size.0 && r.y >= strip.rect.y);
+                    assert!(r.x + r.w > 0.0 && r.x < size.0 && r.y >= strip.rect.y);
                     assert!(strip.thumbs[i + 1..].iter().all(|(_, b)| !r.overlaps(b)));
                 }
                 let (i, r) = strip.thumbs[1];
@@ -951,5 +983,44 @@ mod tests {
         u.moved(t + ms(2000), next, &l);
         u.moved(t + ms(2075), (700.0, 450.0), &l);
         assert!((u.arrows(t + ms(2075))[1] - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn strip_follows_the_touchpad_and_stops_at_the_ends() {
+        for s in [1.0, 1.5] {
+            let mut u = Ui::new(Instant::now());
+            let at = |u: &Ui, index| {
+                let p = Parts { strip: Some((index, 100)), scroll: u.strip_scroll(index), ..parts() };
+                compose((960.0 * s, 700.0 * s), s, &p)
+            };
+            let x = |l: &Layout, i| l.strip.as_ref().unwrap().thumbs.iter().find(|(k, _)| *k == i).map(|t| t.1.x);
+            let start = at(&u, 50);
+            // El panel táctil envía muchos pasos muy pequeños.
+            for _ in 0..40 {
+                assert!(u.scroll_strip(0.5, 50, &at(&u, 50)));
+            }
+            let moved = at(&u, 50);
+            assert_eq!(x(&moved, 52).unwrap(), x(&start, 52).unwrap() - 20.0);
+            let strip = moved.strip.clone().unwrap();
+            let (first, last) = (strip.thumbs.first().unwrap().1, strip.thumbs.last().unwrap().1);
+            assert!(first.x <= 8.0 * s && last.x + last.w >= 952.0 * s, "sin huecos a los lados: {first:?} {last:?}");
+            for (by, end) in [(1e6, 99), (-1e6, 0)] {
+                assert!(u.scroll_strip(by, 50, &at(&u, 50)));
+                assert_eq!(x(&at(&u, 50), end), x(&at(&u, end), end), "mismo sitio que al estar en ella");
+                assert!(!u.scroll_strip(by, 50, &at(&u, 50)));
+            }
+            u.scroll_strip(30.0, 50, &at(&u, 50));
+            assert_ne!(u.strip_scroll(50), 0.0);
+            assert_eq!(u.strip_scroll(51), 0.0, "al cambiar de foto vuelve a centrarse");
+        }
+    }
+
+    #[test]
+    fn strip_that_fits_does_not_scroll() {
+        let mut u = Ui::new(Instant::now());
+        let l = compose((960.0, 700.0), 1.0, &Parts { strip: Some((1, 4)), ..parts() });
+        assert!(!u.scroll_strip(50.0, 1, &l));
+        let none = compose((960.0, 700.0), 1.0, &parts());
+        assert!(!u.scroll_strip(50.0, 1, &none));
     }
 }

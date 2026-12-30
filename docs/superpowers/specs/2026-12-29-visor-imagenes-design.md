@@ -179,3 +179,9 @@ El códec de Windows reparte cada HEIC entre todos los núcleos, así que decodi
 ## Flechas
 
 Anterior y siguiente están siempre en los bordes y a la misma altura. Con el panel de información abierto bajan lo justo para quedar debajo de él; solo en ventanas muy bajas la derecha se coloca a su lado. Cada una aparece cuando el ratón está a unos 100 puntos y se va al alejarse o tras 3 s sin moverlo.
+
+## Tira y comparación
+
+- **Tira:** con la tira a la vista, el gesto horizontal del panel táctil la recorre sin cambiar de foto; sobre ella también sirve la rueda vertical. Se detiene en los extremos y vuelve a su sitio al cambiar de foto.
+- **Zoom:** si la foto está ampliada, la siguiente se abre con el mismo zoom y la misma parte de la imagen. Ajustada, sigue ajustada. Abrir otro archivo empieza ajustado.
+- La última foto que se dejó ampliada se conserva completa (hasta 60 MP) para volver a ella al instante. Se libera al ajustar y pasar de foto.

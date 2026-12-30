@@ -46,6 +46,10 @@ const TIMER_CLOUD: usize = 1;
 const TIMER_BENCH: usize = 2;
 const TIMER_UI: usize = 3;
 const TIMER_NOTICE: usize = 4;
+/// Puntos que avanza la tira por cada paso de rueda.
+const SCROLL: f32 = 100.0;
+/// `MK_CONTROL`: la rueda gira con Ctrl pulsado.
+const WHEEL_CTRL: u32 = 8;
 const TIMER_WATCH: usize = 5;
 /// Cada cuánto se mira si la carpeta cambió. No se deja abierta, para poder expulsar una tarjeta o un disco.
 const WATCH_MS: u32 = 2000;
@@ -178,6 +182,7 @@ impl Viewer {
             next: folder.is_some() && !self.app.at_end(),
             fullscreen: self.app.fullscreen,
             strip: folder.filter(|_| self.has_strip()).map(|f| (f.index, f.entries.len())),
+            scroll: folder.map_or(0.0, |f| self.ui.strip_scroll(f.index)),
             panel: panel.then(|| self.app.last_info().map_or(ALL_ROWS, |i| ui::info_rows(i).len())),
             menu: self.ui.menu,
             toast: self.app.notice().map(|(t, undo)| (t.chars().count(), undo)),
@@ -435,6 +440,30 @@ fn pointer(hwnd: HWND, p: Point, frame: bool) {
     if changed {
         invalidate(hwnd);
     }
+}
+
+/// Desplaza la tira si está a la vista. Con `over`, solo si ese punto está sobre ella.
+/// Devuelve `true` si el gesto era para la tira.
+fn scroll_strip(hwnd: HWND, turns: f32, over: Option<Point>) -> bool {
+    let (win, s) = (client_size(hwnd), scale(hwnd));
+    let state = with(hwnd, |v| {
+        let l = v.layout(win, s);
+        let strip = l.strip.as_ref()?;
+        if over.is_some_and(|p| !strip.rect.contains(p)) {
+            return None;
+        }
+        let index = v.app.folder.as_ref()?.index;
+        let moved = v.ui.scroll_strip(turns * SCROLL * s, index, &l);
+        if moved {
+            let l = v.layout(win, s);
+            v.ui.rehover(&l);
+        }
+        Some(moved)
+    });
+    if state == Some(Some(true)) {
+        invalidate(hwnd);
+    }
+    state.flatten().is_some()
 }
 
 fn press(hwnd: HWND, p: Point) -> Press {
@@ -840,8 +869,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     POINT { x: scaled(hwnd, MIN_SIZE.0), y: scaled(hwnd, MIN_SIZE.1) };
                 return LRESULT(0);
             }
+            WM_MOUSEHWHEEL => {
+                // Dos dedos en horizontal. El panel táctil envía pasos muy pequeños, inercia incluida.
+                scroll_strip(hwnd, (wp.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32, None);
+                return LRESULT(0);
+            }
             WM_MOUSEWHEEL => {
                 let turns = (wp.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+                // Sobre la tira, la rueda la recorre. Pellizcar llega como Ctrl+rueda y sigue siendo zoom.
+                if wp.0 as u32 & WHEEL_CTRL == 0 && scroll_strip(hwnd, -turns, Some(to_client(hwnd, lp))) {
+                    return LRESULT(0);
+                }
                 send(hwnd, Command::ZoomBy(WHEEL_FACTOR.powf(turns), to_client(hwnd, lp)));
                 return LRESULT(0);
             }
