@@ -10,12 +10,14 @@ use crate::decode::{DecodeError, Detail, Picture};
 use crate::folder::{Entry, Folder, same_path};
 use crate::metadata::Info;
 use crate::shell::{Action, RecycleError};
-use crate::store::Store;
+use crate::store::{Shared, Store};
 use crate::text;
 use crate::view::View;
 use crate::worker::Done;
 
 const CACHE_BYTES: usize = 64 << 20;
+/// Ventanas que se abren de una vez como mucho. Es también el límite del Explorador.
+const MAX_WINDOWS: usize = 15;
 /// Las fotos mayores no se conservan completas al dejarlas (unos 240 MB).
 const KEEP_PIXELS: u64 = 60_000_000;
 const ZOOM_TIME: Duration = Duration::from_millis(120);
@@ -32,6 +34,10 @@ pub enum Command {
     Next,
     Prev,
     Open(PathBuf),
+    /// Abre fotos elegidas en esta ventana, sin reemplazar la que ya se ve.
+    OpenAll(Vec<PathBuf>),
+    /// Otra ventana pudo cambiar favoritas o giros.
+    Adopt(Shared),
     /// Resultado de `Effect::List`.
     Listed(PathBuf, io::Result<Folder>),
     /// Vuelve a leer la carpeta por si cambió.
@@ -112,6 +118,8 @@ pub enum Effect {
     WaitNotice(Duration),
     /// Mandar `NextSlide` cuando pase este tiempo. Reemplaza al anterior.
     WaitSlide(Duration),
+    /// Abrir este archivo en otra ventana.
+    Launch(PathBuf),
     /// Impedir o permitir que se apague la pantalla.
     KeepAwake(bool),
     /// Preguntar una carpeta y copiar allí estas fotos.
@@ -383,6 +391,28 @@ impl App {
                 let count = f.entries.len();
                 let next = (1..count).map(|i| (f.index + i) % count).find(|i| !f.entries[*i].cloud_only);
                 next.map_or_else(|| vec![wait], |i| self.run(Command::GoTo(i)))
+            }
+            Command::OpenAll(files) => {
+                let mut files = files.into_iter().take(MAX_WINDOWS);
+                let free = self.opening.is_none() && self.folder.as_ref().is_none_or(|f| f.entries.is_empty());
+                let here = if free { files.next() } else { None };
+                let mut effects = here.map_or_else(Vec::new, |p| self.run(Command::Open(p)));
+                effects.extend(files.map(Effect::Launch));
+                effects
+            }
+            Command::Adopt(shared) => {
+                let before = self.turns();
+                if !self.store.adopt(shared) {
+                    return Vec::new();
+                }
+                let mut effects = Vec::new();
+                if self.turns() != before {
+                    self.zooming = None;
+                    self.refit();
+                    effects = self.request();
+                }
+                effects.push(Effect::Redraw);
+                effects
             }
             Command::ToggleOrder(now) => {
                 let by_date = !self.store.by_date();
@@ -2012,5 +2042,24 @@ mod tests {
         assert_eq!((a.focus, a.clipping, a.notice().map(|n| n.0)), (true, true, Some(text::FOCUS)));
         assert!(a.run(Command::ToggleFocus(t)).contains(&Effect::Redraw));
         assert_eq!((a.focus, a.clipping, a.notice()), (false, true, None));
+    }
+
+    fn launched(e: &[Effect]) -> Vec<PathBuf> {
+        e.iter().filter_map(|e| if let Effect::Launch(p) = e { Some(p.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn chosen_photos_never_replace_the_open_one() {
+        let mut a = app(3, &[]);
+        let e = a.run(Command::OpenAll(vec![path(7), path(8)]));
+        assert_eq!(launched(&e), [path(7), path(8)]);
+        assert_eq!((shown(&a), a.current_path()), (Some(3), Some(path(3).as_path())));
+        // Una ventana vacía se aprovecha para la primera.
+        let mut a = App::new(FIT);
+        let e = a.run(Command::OpenAll(vec![path(7), path(8)]));
+        assert_eq!((wants(&e), launched(&e)), (vec![key(7)], vec![path(8)]));
+        assert!(a.run(Command::OpenAll(Vec::new())).is_empty());
+        // Soltar cientos de fotos no abre cientos de ventanas.
+        assert_eq!(launched(&a.run(Command::OpenAll((0..300).map(path).collect()))).len(), 15);
     }
 }

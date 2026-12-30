@@ -34,38 +34,37 @@ fn window_of(pid: u32) -> Option<HWND> {
 }
 
 #[test]
-fn second_instance_sends_unicode_path() {
-    let dir = std::env::temp_dir().join(format!("dioptra-segunda-{}", std::process::id()));
+fn each_photo_opens_in_its_own_window() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let dir = std::env::temp_dir().join(format!("dioptra-varias-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let start = |name: &str| {
+    let names = ["a.bmp", "Ñandú 📷.bmp", "c.bmp"];
+    // Arrancan a la vez, como al abrir varias fotos juntas en el Explorador.
+    let mut viewers = names.map(|name| {
         let path = dir.join(name);
         std::fs::write(&path, bmp(300, 200)).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_dioptra"));
-        c.env("LOCALAPPDATA", &dir).env("DIOPTRA_INSTANCIA", format!("segunda-{}", std::process::id()));
+        c.env("LOCALAPPDATA", &dir).env("DIOPTRA_INSTANCIA", format!("varias-{}", std::process::id()));
         c.arg(path).spawn().unwrap()
-    };
-    // Arrancan casi a la vez, como al abrir varias fotos juntas en el Explorador.
-    let mut first = start("a.bmp");
-    std::thread::sleep(Duration::from_millis(30));
-    let mut second = start("Ñandú 📷.bmp");
-    let limit = Instant::now() + Duration::from_secs(5);
-    let mut title = String::new();
-    let mut ended = None;
-    while Instant::now() < limit && !(ended.is_some() && title.starts_with("Ñandú 📷.bmp")) {
-        std::thread::sleep(Duration::from_millis(20));
-        ended = ended.or(second.try_wait().unwrap());
-        if let Some(h) = window_of(first.id()) {
-            let mut buf = [0u16; 200];
-            // SAFETY: el búfer es local y se pasa con su tamaño.
-            let n = unsafe { GetWindowTextW(h, &mut buf) } as usize;
-            title = String::from_utf16_lossy(&buf[..n]);
-        }
-    }
-    let alive = first.try_wait().unwrap().is_none();
-    let _ = (first.kill(), first.wait(), second.kill(), second.wait());
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    let seen = viewers.each_mut().map(|v| {
+        let h = window_of(v.id())?;
+        let (mut buf, mut r) = ([0u16; 200], RECT::default());
+        // SAFETY: las salidas son locales.
+        let n = unsafe { GetWindowRect(h, &mut r).ok().map(|()| GetWindowTextW(h, &mut buf)) }? as usize;
+        Some((String::from_utf16_lossy(&buf[..n]), (r.left, r.top)))
+    });
+    viewers.iter_mut().for_each(|v| drop((v.kill(), v.wait())));
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(alive && ended.is_some_and(|s| s.success()), "{ended:?}");
-    assert!(title.starts_with("Ñandú 📷.bmp"), "{title}");
+    let seen = seen.map(|s| s.expect("cada foto tiene su ventana"));
+    for (name, (title, _)) in names.iter().zip(&seen) {
+        assert!(title.starts_with(name), "{title}");
+    }
+    let places: std::collections::HashSet<_> = seen.iter().map(|s| s.1).collect();
+    assert_eq!(places.len(), 3, "no se tapan: {places:?}");
 }
 
 #[test]

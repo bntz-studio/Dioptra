@@ -12,7 +12,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
@@ -75,6 +74,8 @@ enum Event {
     Thumb(Entry, Option<Arc<Picture>>),
     Recycled(PathBuf, std::result::Result<(), RecycleError>),
     Reply(Reply),
+    /// Favoritas y giros guardados, quizá por otra ventana.
+    Shared(store::Shared),
     /// La carpeta ganó o perdió archivos.
     Changed,
 }
@@ -315,6 +316,11 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
             Effect::WaitSlide(time) => {
                 // SAFETY: temporizador de una ventana propia. Reemplaza al anterior.
                 unsafe { SetTimer(Some(hwnd), TIMER_SLIDE, time.as_millis() as u32, None) };
+            }
+            Effect::Launch(file) => {
+                if instance::launch(&file).is_err() {
+                    send(hwnd, Command::Notify(text::NOT_DONE, Instant::now()));
+                }
             }
             Effect::KeepAwake(on) => {
                 let state = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS };
@@ -630,6 +636,16 @@ fn read_screen(monitor: HMONITOR, mail: Mailbox) {
     std::thread::spawn(move || mail.send(Event::Screen(color::monitor_profile(&device))));
 }
 
+/// Lee lo que hayan guardado las demás ventanas.
+fn read_shared(hwnd: HWND) {
+    let Some((store, mail)) = with(hwnd, |v| (v.app.store.clone(), v.mail.clone())) else { return };
+    std::thread::spawn(move || {
+        if let Some(s) = store.reread() {
+            mail.send(Event::Shared(s));
+        }
+    });
+}
+
 fn check_screen(hwnd: HWND, force: bool) {
     // SAFETY: consulta sin efectos.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -717,6 +733,7 @@ fn drain(hwnd: HWND) {
                 }
             }
             Event::Listed(p, r) => send(hwnd, Command::Listed(p, r)),
+            Event::Shared(s) => send(hwnd, Command::Adopt(s)),
             Event::Changed => send(hwnd, Command::Recheck),
             Event::Refreshed(f) => send(hwnd, Command::Refreshed(f)),
             Event::Info(p, i) => {
@@ -744,8 +761,8 @@ fn drain(hwnd: HWND) {
     }
 }
 
-fn open_dialog(hwnd: HWND) -> Result<PathBuf> {
-    // SAFETY: COM se inicia en este hilo y la ruta devuelta se libera tras copiarla.
+fn open_dialog(hwnd: HWND) -> Result<Vec<PathBuf>> {
+    // SAFETY: COM se inicia en este hilo.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let types = HSTRING::from(EXTENSIONS.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";"));
@@ -754,6 +771,7 @@ fn open_dialog(hwnd: HWND) -> Result<PathBuf> {
             pszName: w!("Fotos"),
             pszSpec: PCWSTR(types.as_ptr()),
         }])?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM)?;
         chosen(hwnd, &dialog)
     }
 }
@@ -766,30 +784,39 @@ fn pick_folder(hwnd: HWND) -> Result<PathBuf> {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
         dialog.SetTitle(&HSTRING::from(text::COPY_FAVORITES))?;
-        chosen(hwnd, &dialog)
+        chosen(hwnd, &dialog)?.pop().ok_or_else(|| E_FAIL.into())
     }
 }
 
 /// Muestra el diálogo y devuelve lo elegido.
-unsafe fn chosen(hwnd: HWND, dialog: &IFileOpenDialog) -> Result<PathBuf> {
-    // SAFETY: la ruta devuelta se libera tras copiarla.
+unsafe fn chosen(hwnd: HWND, dialog: &IFileOpenDialog) -> Result<Vec<PathBuf>> {
+    // SAFETY: cada ruta devuelta se libera tras copiarla.
     unsafe {
         dialog.Show(Some(hwnd))?;
-        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let path = PathBuf::from(HSTRING::from_wide(name.as_wide()).to_os_string());
-        CoTaskMemFree(Some(name.0.cast()));
-        Ok(path)
+        let items = dialog.GetResults()?;
+        (0..items.GetCount()?)
+            .map(|i| {
+                let name = items.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let path = PathBuf::from(HSTRING::from_wide(name.as_wide()).to_os_string());
+                CoTaskMemFree(Some(name.0 as _));
+                Ok(path)
+            })
+            .collect()
     }
 }
 
-fn dropped_file(drop: HDROP) -> Option<PathBuf> {
+fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
     // SAFETY: `drop` viene de WM_DROPFILES y se libera una sola vez.
     unsafe {
-        let len = DragQueryFileW(drop, 0, None);
-        let mut buf = vec![0u16; len as usize + 1];
-        let n = DragQueryFileW(drop, 0, Some(&mut buf));
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        let files = (0..count).filter_map(|i| {
+            let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+            let n = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+            (n > 0).then(|| PathBuf::from(HSTRING::from_wide(&buf[..n]).to_os_string()))
+        });
+        let files = files.collect();
         DragFinish(drop);
-        (n > 0).then(|| PathBuf::from(HSTRING::from_wide(&buf[..n as usize]).to_os_string()))
+        files
     }
 }
 
@@ -987,7 +1014,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     return LRESULT(1);
                 }
             }
-            WM_ACTIVATE if wp.0 & 0xFFFF != 0 => send(hwnd, Command::Recheck),
+            WM_ACTIVATE if wp.0 & 0xFFFF != 0 => {
+                send(hwnd, Command::Recheck);
+                read_shared(hwnd);
+            }
             WM_EVENTS => {
                 drain(hwnd);
                 return LRESULT(0);
@@ -1056,31 +1086,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_OPEN_DIALOG => {
-                if let Ok(p) = open_dialog(hwnd) {
-                    send(hwnd, Command::Open(p));
+                if let Ok(files) = open_dialog(hwnd) {
+                    send(hwnd, Command::OpenAll(files));
                 }
                 return LRESULT(0);
             }
-            WM_COPYDATA => {
-                // SAFETY: Windows garantiza la estructura mientras dura el mensaje.
-                let Some(path) = instance::receive(&*(lp.0 as *const COPYDATASTRUCT)) else { return LRESULT(0) };
-                // Aún arrancando: el otro visor lo volverá a intentar.
-                if with(hwnd, |_| ()).is_none() {
-                    return LRESULT(0);
-                }
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = SetForegroundWindow(hwnd);
-                if let Some(p) = path {
-                    send(hwnd, Command::Open(p));
-                }
-                return LRESULT(1);
-            }
             WM_DROPFILES => {
-                if let Some(p) = dropped_file(HDROP(wp.0 as _)) {
-                    send(hwnd, Command::Open(p));
-                }
+                send(hwnd, Command::OpenAll(dropped_files(HDROP(wp.0 as _))));
                 return LRESULT(0);
             }
             WM_MOVE => check_screen(hwnd, false),
@@ -1201,13 +1213,17 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         };
         RegisterClassExW(&class);
         let (w, h) = ((work.right - work.left) * 3 / 4, (work.bottom - work.top) * 3 / 4);
+        // Una sobre otra, la última taparía a las demás.
+        let margin = ((work.right - work.left - w) / 2, (work.bottom - work.top - h) / 2);
+        let step = 32 * GetDpiForSystem() as i32 / 96;
+        let away = instance::cascade(if bench { 0 } else { instance::slot() }, step, margin);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             &name,
             w!("Dioptra"),
             WS_OVERLAPPEDWINDOW,
-            work.left + (work.right - work.left - w) / 2,
-            work.top + (work.bottom - work.top - h) / 2,
+            work.left + margin.0 + away.0,
+            work.top + margin.1 + away.1,
             w,
             h,
             None,

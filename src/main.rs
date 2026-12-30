@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use dioptra::{install, instance, shell, text, window};
+use dioptra::{install, shell, text, window};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MESSAGEBOX_STYLE, MessageBoxW};
 use windows::core::{HSTRING, w};
 
@@ -32,10 +32,6 @@ fn main() -> windows::core::Result<()> {
         return Ok(());
     }
     let bench = args.next_if(|a| a == "--bench").is_some();
-    // Otro visor ya abierto puede tener otra carpeta de trabajo.
     let file = args.next().map(|f| std::path::absolute(&f).unwrap_or(PathBuf::from(f)));
-    if !bench && instance::hand_over(file.as_deref()) {
-        return Ok(());
-    }
     window::run(file, bench)
 }

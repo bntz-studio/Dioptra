@@ -215,3 +215,14 @@ Anterior y siguiente están siempre en los bordes y a la misma altura. Con el pa
 - La foto se analiza siempre reducida a 1920×1200 como máximo, aunque se vea ampliada: a tamaño completo el grano parecería enfocado. Por eso no distingue un desenfoque muy leve.
 - Las zonas lisas o de poco contraste no se marcan aunque estén enfocadas.
 - Lo calcula la gráfica una vez por foto, solo mientras está activado.
+
+## Varias ventanas
+
+Sustituye a la ventana única: abrir una foto ya no reemplaza la que está abierta.
+
+- Cada foto abierta desde Windows arranca su propio visor, un poco desplazado de los demás para que no se tapen. El puesto se reserva con un cerrojo que Windows suelta al terminar el visor.
+- Al soltar fotos en una ventana o elegir varias en el diálogo, se abren en ventanas nuevas, hasta 15 de una vez. Una ventana vacía muestra ella misma la primera.
+- Las flechas, la tira y la presentación siguen recorriendo la carpeta en su ventana.
+- Favoritas y giros son comunes: se leen de nuevo al activar una ventana. El aspecto (tira, información, orden) es de cada una hasta que se abra otra.
+- Los visores guardan de uno en uno, con un archivo `.lock`, y cada uno aplica solo lo que cambió.
+- Cada ventana usa su propia memoria.

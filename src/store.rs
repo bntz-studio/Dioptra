@@ -30,6 +30,12 @@ pub struct Store {
     saved: Arc<Mutex<(u64, Data)>>,
 }
 
+/// Lo guardado en el disco, y con qué versión se comparó.
+pub struct Shared {
+    data: Data,
+    version: u64,
+}
+
 impl PartialEq for Store {
     fn eq(&self, o: &Store) -> bool {
         self.version == o.version
@@ -136,6 +142,29 @@ impl Store {
         self.data.by_date = v;
     }
 
+    /// Lee lo que otros visores hayan guardado. Lee el disco: no llamar desde la ventana.
+    pub fn reread(&self) -> Option<Shared> {
+        let data = serde_json::from_slice(&std::fs::read(self.file.as_ref()?).ok()?).ok()?;
+        Some(Shared { data, version: self.version })
+    }
+
+    /// Toma las favoritas y los giros de otros visores. Devuelve `true` si cambió algo.
+    pub fn adopt(&mut self, shared: Shared) -> bool {
+        // Sin esperar: quien guarda puede tener el cerrojo un rato. Se repetirá la próxima vez.
+        let Ok(mut saved) = self.saved.try_lock() else { return false };
+        // Con cambios sin guardar, al guardarlos ya se mezclará todo.
+        if shared.version != self.version || saved.0 != self.version {
+            return false;
+        }
+        let Data { favorites, rotations, .. } = shared.data;
+        let changed = favorites != self.data.favorites || rotations != self.data.rotations;
+        for data in [&mut self.data, &mut saved.1] {
+            data.favorites.clone_from(&favorites);
+            data.rotations.clone_from(&rotations);
+        }
+        changed
+    }
+
     /// Escribe un temporal y lo pone en lugar del archivo, para no dejarlo nunca a medias.
     pub fn save(&self) -> io::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
@@ -149,6 +178,9 @@ impl Store {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // De uno en uno: dos visores que guardan a la vez se borrarían lo del otro. Se suelta al salir.
+        let turn = std::fs::File::create(with_suffix(file, ".lock"))?;
+        turn.lock()?;
         // Otro visor pudo guardar entretanto: solo se aplica lo que cambió en este.
         let data = match std::fs::read(file) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_or(self.data.clone(), |disk| merge(disk, &saved.1, &self.data)),
@@ -360,5 +392,68 @@ mod tests {
         b.save().unwrap();
         let s = Store::load(t.file());
         assert!(s.by_date() && s.strip_visible());
+    }
+
+    #[test]
+    fn adopts_what_another_viewer_saved() {
+        let t = Temp::new("adopt");
+        let b_photo: &Path = "C:/b.jpg".as_ref();
+        let mut a = Store::load(t.file());
+        a.toggle_favorite(A.as_ref());
+        a.save().unwrap();
+        let mut b = Store::load(t.file());
+        b.toggle_favorite(b_photo);
+        b.toggle_favorite(A.as_ref());
+        b.rotate(b_photo);
+        b.set_strip_visible(true);
+        b.save().unwrap();
+        let shared = a.reread().unwrap();
+        assert!(a.adopt(shared));
+        assert_eq!((a.favorite(b_photo), a.favorite(A.as_ref()), a.rotation(b_photo)), (true, false, 1));
+        assert!(!a.strip_visible(), "cada ventana conserva su aspecto");
+        let shared = a.reread().unwrap();
+        assert!(!a.adopt(shared), "nada nuevo");
+        // Lo adoptado no se pierde ni se deshace al guardar después.
+        a.toggle_favorite("C:/c.jpg".as_ref());
+        a.save().unwrap();
+        let s = Store::load(t.file());
+        assert!(s.favorite(b_photo) && s.favorite("C:/c.jpg".as_ref()) && !s.favorite(A.as_ref()) && s.strip_visible());
+    }
+
+    #[test]
+    fn adopting_never_drops_unsaved_changes() {
+        let t = Temp::new("adopt-unsaved");
+        let mut a = Store::load(t.file());
+        let mut b = Store::load(t.file());
+        b.toggle_favorite("C:/b.jpg".as_ref());
+        b.save().unwrap();
+        let shared = a.reread().unwrap();
+        a.toggle_favorite(A.as_ref());
+        assert!(!a.adopt(shared), "cambió mientras se leía");
+        assert!(a.favorite(A.as_ref()));
+        a.save().unwrap();
+        let s = Store::load(t.file());
+        assert!(s.favorite(A.as_ref()) && s.favorite("C:/b.jpg".as_ref()));
+    }
+
+    #[test]
+    fn viewers_saving_at_once_lose_nothing() {
+        let t = Temp::new("at-once");
+        let viewers: Vec<_> = (0..6)
+            .map(|v| {
+                let file = t.file();
+                std::thread::spawn(move || {
+                    let mut s = Store::load(file);
+                    for i in 0..10 {
+                        s.toggle_favorite(format!("C:/{v}-{i}.jpg").as_ref());
+                        s.save().unwrap();
+                    }
+                })
+            })
+            .collect();
+        let failed = viewers.into_iter().map(|v| v.join()).filter(|r| r.is_err()).count();
+        let s = Store::load(t.file());
+        let kept = (0..60).filter(|n| s.favorite(format!("C:/{}-{}.jpg", n / 10, n % 10).as_ref())).count();
+        assert_eq!((failed, kept), (0, 60));
     }
 }
