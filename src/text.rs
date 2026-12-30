@@ -38,6 +38,11 @@ pub const NO_FAVORITES: &str = "No hay favoritas en esta carpeta";
 pub const FAVORITES_COPIED: &str = "Favoritas copiadas";
 pub const FAVORITES_PARTIAL: &str = "No se copiaron todas las favoritas";
 pub const SAME_FOLDER: &str = "Las favoritas ya están en esa carpeta";
+pub const SLIDESHOW: &str = "Presentación";
+/// Sustituye a la anterior mientras dura.
+pub const END_SLIDESHOW: &str = "Terminar presentación";
+/// Al empezarla.
+pub const PLAYING: &str = "Presentación · Esc para salir";
 pub const SORT_BY_DATE: &str = "Ordenar por fecha";
 /// Sustituye a la anterior mientras se ordena por fecha.
 pub const SORT_BY_NAME: &str = "Ordenar por nombre";

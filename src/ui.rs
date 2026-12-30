@@ -170,6 +170,7 @@ pub fn labels(menu: Menu) -> Vec<&'static str> {
     match menu {
         Menu::Zoom => ZOOM_LEVELS.iter().map(|l| l.0).collect(),
         Menu::More => vec![
+            text::SLIDESHOW,
             text::ONLY_FAVORITES,
             text::COPY_FAVORITES,
             text::SORT_BY_DATE,
@@ -186,6 +187,7 @@ pub fn labels(menu: Menu) -> Vec<&'static str> {
 /// Orden de cada fila del menú `…`.
 pub fn more_command(item: usize, now: Instant) -> Option<Command> {
     Some(match labels(Menu::More).get(item).copied()? {
+        text::SLIDESHOW => Command::Slideshow(now),
         text::ONLY_FAVORITES => Command::ToggleFavorites(now),
         text::COPY_FAVORITES => Command::CopyFavorites(now),
         text::SORT_BY_DATE => Command::ToggleOrder(now),
@@ -263,7 +265,10 @@ impl Layout {
             Menu::More => (Control::More, 216.0),
         };
         let Some((_, anchor)) = self.items.iter().find(|(c, _)| *c == button) else { return };
-        let (pad, row, w) = (px(4.0), px(28.0), px(width));
+        let (pad, w) = (px(4.0), px(width));
+        // En una ventana muy baja las filas se juntan para que quepan todas.
+        let room = self.dock.y - self.titlebar.h - px(8.0) - pad * 2.0;
+        let row = px(30.0).min((room / count as f32).floor());
         let h = row * count as f32 + pad * 2.0;
         let x = (anchor.x + (anchor.w - w) / 2.0).round().min(self.titlebar.w - px(8.0) - w);
         let panel = Rect { x, y: self.dock.y - px(8.0) - h, w, h };
@@ -900,13 +905,14 @@ mod tests {
                 let l = compose((win.0 * s, win.1 * s), s, &Parts { menu: Some(Menu::More), ..parts() });
                 let (r, rows) = l.menu.unwrap();
                 assert!(r.x >= 0.0 && r.x + r.w <= win.0 * s && r.y >= l.titlebar.h && r.y + r.h <= l.dock.y);
-                assert_eq!(rows.len(), 9);
+                assert_eq!(rows.len(), 10);
             }
         }
         let t = Instant::now();
         assert_eq!(
             labels(Menu::More),
             [
+                text::SLIDESHOW,
                 text::ONLY_FAVORITES,
                 text::COPY_FAVORITES,
                 text::SORT_BY_DATE,
@@ -918,16 +924,17 @@ mod tests {
                 text::DEFAULT_APPS
             ]
         );
-        assert!(matches!(more_command(0, t), Some(Command::ToggleFavorites(_))));
-        assert!(matches!(more_command(1, t), Some(Command::CopyFavorites(_))));
-        assert!(matches!(more_command(2, t), Some(Command::ToggleOrder(_))));
-        assert!(matches!(more_command(3, t), Some(Command::ToggleClipping(_))));
-        assert!(matches!(more_command(4, t), Some(Command::Do(Action::Reveal))));
-        assert!(matches!(more_command(5, t), Some(Command::Do(Action::CopyPath))));
-        assert!(matches!(more_command(6, t), Some(Command::Do(Action::Wallpaper))));
-        assert!(matches!(more_command(7, t), Some(Command::Delete(_))));
-        assert!(matches!(more_command(8, t), Some(Command::Do(Action::DefaultApps))));
-        assert!(more_command(9, t).is_none());
+        assert!(matches!(more_command(0, t), Some(Command::Slideshow(_))));
+        assert!(matches!(more_command(1, t), Some(Command::ToggleFavorites(_))));
+        assert!(matches!(more_command(2, t), Some(Command::CopyFavorites(_))));
+        assert!(matches!(more_command(3, t), Some(Command::ToggleOrder(_))));
+        assert!(matches!(more_command(4, t), Some(Command::ToggleClipping(_))));
+        assert!(matches!(more_command(5, t), Some(Command::Do(Action::Reveal))));
+        assert!(matches!(more_command(6, t), Some(Command::Do(Action::CopyPath))));
+        assert!(matches!(more_command(7, t), Some(Command::Do(Action::Wallpaper))));
+        assert!(matches!(more_command(8, t), Some(Command::Delete(_))));
+        assert!(matches!(more_command(9, t), Some(Command::Do(Action::DefaultApps))));
+        assert!(more_command(10, t).is_none());
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub struct Overlay {
     pub clipping: bool,
     /// Se ordena por fecha.
     pub by_date: bool,
+    /// Hay una presentación en marcha.
+    pub playing: bool,
     /// Etiquetas y valores del panel de información.
     pub rows: Vec<(&'static str, String)>,
     pub histogram: Option<Histogram>,
@@ -568,6 +570,7 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
             for (i, (r, label)) in rows.iter().zip(labels(menu)).enumerate() {
                 let label = match label {
                     text::ONLY_FAVORITES if o.filtered => text::ALL_PHOTOS,
+                    text::SLIDESHOW if o.playing => text::END_SLIDESHOW,
                     text::SORT_BY_DATE if o.by_date => text::SORT_BY_NAME,
                     text::SHOW_CLIPPING if o.clipping => text::HIDE_CLIPPING,
                     _ => label,

@@ -201,3 +201,10 @@ Anterior y siguiente están siempre en los bordes y a la misma altura. Con el pa
 - El menú `…` alterna entre ordenar por nombre y por fecha, de la más antigua a la más reciente. La foto abierta no cambia y la elección se recuerda para todas las carpetas.
 - Se usa la fecha de modificación del archivo: viene con el listado, sin abrir ni descargar ninguna foto. En una muestra de 95 fotos propias coincidió con la de captura en 92. Editar o girar una foto con otro programa puede moverla al final.
 - Con la misma fecha, se ordena por nombre.
+
+## Presentación
+
+- `F5` o el menú `…` pasan las fotos solas a pantalla completa, ajustadas y en el orden de la carpeta (o solo las favoritas). `Esc`, `F5` o `F` la terminan y la ventana vuelve a como estaba.
+- Cada foto se ve 5 segundos, contados desde que aparece. Pasar a mano reinicia la cuenta. Al llegar al final vuelve a empezar.
+- Se saltan las fotos que solo están en la nube: no se descarga nada sin pedirlo.
+- La tira y el panel se ocultan mientras dura, sin cambiar los ajustes guardados. La pantalla no se apaga.

@@ -19,6 +19,7 @@ use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
@@ -50,6 +51,7 @@ const TIMER_NOTICE: usize = 4;
 const SCROLL: f32 = 100.0;
 /// `MK_CONTROL`: la rueda gira con Ctrl pulsado.
 const WHEEL_CTRL: u32 = 8;
+const TIMER_SLIDE: usize = 6;
 const TIMER_WATCH: usize = 5;
 /// Cada cuánto se mira si la carpeta cambió. No se deja abierta, para poder expulsar una tarjeta o un disco.
 const WATCH_MS: u32 = 2000;
@@ -152,7 +154,7 @@ struct Viewer {
 impl Viewer {
     fn has_strip(&self) -> bool {
         let some = self.app.folder.as_ref().is_some_and(|f| !f.entries.is_empty());
-        some && (self.app.strip || self.ui.peek)
+        some && (self.app.strip && !self.app.playing() || self.ui.peek)
     }
 
     /// Pide las miniaturas que faltan. Mientras carga la foto, no compite con ella.
@@ -175,7 +177,7 @@ impl Viewer {
     /// Controles que tienen sentido ahora mismo.
     fn layout(&self, win: Point, scale: f32) -> Layout {
         let folder = self.app.folder.as_ref();
-        let panel = self.app.panel && matches!(self.app.canvas, Canvas::Photo(_) | Canvas::Loading);
+        let panel = self.app.panel && !self.app.playing() && matches!(self.app.canvas, Canvas::Photo(_) | Canvas::Loading);
         let parts = Parts {
             photo: matches!(self.app.canvas, Canvas::Photo(_)),
             prev: folder.is_some_and(|f| f.index > 0),
@@ -240,6 +242,7 @@ impl Viewer {
             filtered: app.filtered,
             clipping: app.clipping,
             by_date: app.by_date(),
+            playing: app.playing(),
             favorite: app.current_path().is_some_and(|p| app.store.favorite(p)),
             rows: app.info().map(ui::info_rows).unwrap_or_default(),
             histogram: app.info().map(|i| i.histogram.clone()),
@@ -307,6 +310,15 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
             Effect::WaitNotice(time) => {
                 // SAFETY: temporizador de una ventana propia. Reemplaza al anterior.
                 unsafe { SetTimer(Some(hwnd), TIMER_NOTICE, time.as_millis() as u32 + 10, None) };
+            }
+            Effect::WaitSlide(time) => {
+                // SAFETY: temporizador de una ventana propia. Reemplaza al anterior.
+                unsafe { SetTimer(Some(hwnd), TIMER_SLIDE, time.as_millis() as u32, None) };
+            }
+            Effect::KeepAwake(on) => {
+                let state = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS };
+                // SAFETY: solo afecta a este hilo, y Windows lo anula cuando termina.
+                unsafe { SetThreadExecutionState(state) };
             }
             Effect::CopyTo(files) => {
                 // El diálogo atiende mensajes de la ventana: no puede haber préstamos activos.
@@ -991,6 +1003,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let _ = KillTimer(Some(hwnd), TIMER_NOTICE);
                         send(hwnd, Command::Expire(Instant::now()));
                     }
+                    TIMER_SLIDE => {
+                        let _ = KillTimer(Some(hwnd), TIMER_SLIDE);
+                        send(hwnd, Command::NextSlide);
+                    }
                     TIMER_BENCH => bench_tick(hwnd),
                     TIMER_WATCH => watch(hwnd),
                     _ => {}
@@ -1013,6 +1029,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             send(hwnd, Command::Escape);
                         }
                     }
+                    VK_F5 if lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Slideshow(Instant::now())),
                     VK_F | VK_F11 if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Fullscreen),
                     VK_R if !ctrl => send(hwnd, Command::Rotate),
                     VK_S if !ctrl && lp.0 & KEY_REPEAT == 0 => {

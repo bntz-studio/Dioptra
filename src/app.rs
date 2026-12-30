@@ -21,6 +21,8 @@ const KEEP_PIXELS: u64 = 60_000_000;
 const ZOOM_TIME: Duration = Duration::from_millis(120);
 pub const UNDO_TIME: Duration = Duration::from_secs(6);
 const NOTICE_TIME: Duration = Duration::from_secs(4);
+/// Cuánto se ve cada foto de la presentación.
+const SLIDE_TIME: Duration = Duration::from_secs(5);
 const BUTTON_FACTOR: f32 = 1.25;
 
 /// Posición en píxeles de la ventana.
@@ -55,6 +57,10 @@ pub enum Command {
     Favorite,
     /// Muestra solo las favoritas de la carpeta, o vuelve a mostrar todas.
     ToggleFavorites(Instant),
+    /// Empieza la presentación a pantalla completa, o la termina.
+    Slideshow(Instant),
+    /// Venció el plazo de `Effect::WaitSlide`.
+    NextSlide,
     /// Ordena la carpeta por fecha, o de nuevo por nombre.
     ToggleOrder(Instant),
     /// Marca las luces quemadas y las sombras sin detalle, o deja de hacerlo.
@@ -102,6 +108,10 @@ pub enum Effect {
     Recycle(PathBuf),
     /// Llamar a `Expire` cuando pase este tiempo. Reemplaza al anterior.
     WaitNotice(Duration),
+    /// Mandar `NextSlide` cuando pase este tiempo. Reemplaza al anterior.
+    WaitSlide(Duration),
+    /// Impedir o permitir que se apague la pantalla.
+    KeepAwake(bool),
     /// Preguntar una carpeta y copiar allí estas fotos.
     CopyTo(Vec<PathBuf>),
     /// Acción, foto y cuartos de vuelta.
@@ -137,6 +147,8 @@ pub struct App {
     pub filtered: bool,
     /// Se marcan las luces quemadas y las sombras sin detalle.
     pub clipping: bool,
+    /// Presentación en marcha, y si ya se estaba a pantalla completa al empezarla.
+    slides: Option<bool>,
     /// Últimos datos recibidos, que pueden ser de una foto anterior.
     info: Option<(PathBuf, Info)>,
     /// Foto cuyos datos ya se pidieron.
@@ -178,6 +190,7 @@ impl App {
             strip: false,
             filtered: false,
             clipping: false,
+            slides: None,
             info: None,
             asked: None,
             win: (1.0, 1.0),
@@ -299,6 +312,7 @@ impl App {
                 self.view.pan(delta, img, self.win);
                 if self.view.center == before { Vec::new() } else { vec![Effect::Redraw] }
             }
+            Command::Fullscreen if self.playing() => self.end_slides(false),
             Command::Fullscreen => {
                 self.fullscreen = !self.fullscreen;
                 vec![Effect::SetFullscreen(self.fullscreen)]
@@ -336,6 +350,34 @@ impl App {
                 let mut effects = self.request();
                 effects.push(Effect::Redraw);
                 effects
+            }
+            Command::Slideshow(now) => {
+                if let Some(before) = self.slides {
+                    return self.end_slides(before);
+                }
+                if self.opening.is_some() || self.folder.as_ref().is_none_or(|f| f.entries.is_empty()) {
+                    return Vec::new();
+                }
+                self.slides = Some(self.fullscreen);
+                let mut effects = vec![Effect::KeepAwake(true)];
+                if !self.fullscreen {
+                    self.fullscreen = true;
+                    effects.push(Effect::SetFullscreen(true));
+                }
+                self.zooming = None;
+                self.carried = None;
+                self.refit();
+                effects.extend(self.request());
+                effects.extend(self.slide());
+                effects.extend(self.run(Command::Notify(text::PLAYING, now)));
+                effects
+            }
+            Command::NextSlide => {
+                let (Some(wait), Some(f)) = (self.slide(), &self.folder) else { return Vec::new() };
+                // Da la vuelta al llegar al final. No descarga nada de la nube.
+                let count = f.entries.len();
+                let next = (1..count).map(|i| (f.index + i) % count).find(|i| !f.entries[*i].cloud_only);
+                next.map_or_else(|| vec![wait], |i| self.run(Command::GoTo(i)))
             }
             Command::ToggleOrder(now) => {
                 let by_date = !self.store.by_date();
@@ -452,6 +494,7 @@ impl App {
                 effects.extend(self.inspect());
                 effects
             }
+            Command::Escape if let Some(before) = self.slides => self.end_slides(before),
             Command::Escape if self.fullscreen => self.run(Command::Fullscreen),
             Command::Escape | Command::Close => {
                 let mut effects = self.commit();
@@ -516,6 +559,33 @@ impl App {
         if !gone.is_empty() {
             folder.hide(|p| gone.iter().any(|g| same_path(g, p)));
         }
+    }
+
+    /// Hay una presentación en marcha.
+    pub fn playing(&self) -> bool {
+        self.slides.is_some()
+    }
+
+    /// Plazo de la foto actual. Mientras carga no corre: empieza cuando se ve.
+    fn slide(&self) -> Option<Effect> {
+        let settled = match self.canvas {
+            Canvas::Photo(_) => true,
+            Canvas::Message(m) => m != text::CLOUD,
+            _ => false,
+        };
+        (self.playing() && settled).then_some(Effect::WaitSlide(SLIDE_TIME))
+    }
+
+    fn end_slides(&mut self, fullscreen: bool) -> Vec<Effect> {
+        self.slides = None;
+        self.notice.take_if(|(t, _)| *t == text::PLAYING);
+        let mut effects = vec![Effect::KeepAwake(false)];
+        if fullscreen != self.fullscreen {
+            self.fullscreen = fullscreen;
+            effects.push(Effect::SetFullscreen(fullscreen));
+        }
+        effects.push(Effect::Redraw);
+        effects
     }
 
     pub fn by_date(&self) -> bool {
@@ -696,7 +766,11 @@ impl App {
         let Some(entry) = self.folder.as_ref().and_then(|f| f.current()) else {
             self.canvas = Canvas::Empty;
             self.shown = None;
-            return vec![Effect::SetWanted(Vec::new()), Effect::Redraw];
+            let mut effects = vec![Effect::SetWanted(Vec::new()), Effect::Redraw];
+            if let Some(before) = self.slides {
+                effects.extend(self.end_slides(before));
+            }
+            return effects;
         };
         let key = Key { path: entry.path.clone(), detail: self.fit_for(&entry.path) };
         let cloud = entry.cloud_only;
@@ -709,6 +783,7 @@ impl App {
                 effects.extend(self.request());
                 effects.push(Effect::Redraw);
                 effects.extend(self.inspect());
+                effects.extend(self.slide());
                 return effects;
             }
             None if cloud => {
@@ -810,6 +885,7 @@ impl App {
                 let mut effects = if blurry { self.request() } else { Vec::new() };
                 effects.push(Effect::Redraw);
                 effects.extend(self.inspect());
+                effects.extend(self.slide());
                 effects
             }
             // Si la foto ya se ve, un fallo al cargar la versión completa no la quita.
@@ -825,6 +901,7 @@ impl App {
                 if e == DecodeError::Missing && self.folder.is_some() {
                     effects.push(Effect::Refresh);
                 }
+                effects.extend(self.slide());
                 effects
             }
         }
@@ -1835,5 +1912,80 @@ mod tests {
         a.run(Command::Open(dir.clone()));
         a.run(Command::Listed(dir.clone(), Ok(backwards(&dir.join("_")))));
         assert_eq!(a.current_path(), Some(path(8).as_path()));
+    }
+
+    const WAIT: Effect = Effect::WaitSlide(SLIDE_TIME);
+
+    /// Presentación en marcha en la foto `current` de 9, ya visible.
+    fn playing(current: usize, cloud: &[usize]) -> App {
+        let mut a = app(current, cloud);
+        a.run(Command::Slideshow(Instant::now()));
+        a
+    }
+
+    #[test]
+    fn slideshow_goes_fullscreen_and_advances() {
+        let mut a = app(3, &[]);
+        let e = a.run(Command::Slideshow(Instant::now()));
+        assert!(a.playing() && a.fullscreen);
+        assert!([Effect::SetFullscreen(true), Effect::KeepAwake(true), WAIT].iter().all(|x| e.contains(x)), "{e:?}");
+        assert_eq!(a.notice().map(|n| n.0), Some(text::PLAYING));
+        a.on_done(done(4));
+        assert!(a.run(Command::NextSlide).contains(&WAIT));
+        assert_eq!(shown(&a), Some(4));
+    }
+
+    #[test]
+    fn each_slide_counts_from_when_it_is_seen() {
+        let mut a = playing(3, &[]);
+        assert!(!a.run(Command::NextSlide).contains(&WAIT), "la 4 aún carga");
+        assert!(a.run(Command::NextSlide).is_empty(), "un plazo anterior no la salta");
+        assert_eq!(a.current_path(), Some(path(4).as_path()));
+        assert!(a.on_done(done(4)).contains(&WAIT));
+        // Pasar a mano empieza a contar de nuevo, y una foto dañada no la detiene.
+        a.run(Command::Next);
+        let bad = Done { key: key(5), result: Err(DecodeError::Corrupt) };
+        assert!(a.on_done(bad).contains(&WAIT));
+        a.run(Command::NextSlide);
+        assert_eq!(a.current_path(), Some(path(6).as_path()));
+    }
+
+    #[test]
+    fn slideshow_loops_and_never_downloads() {
+        let mut a = playing(6, &[7, 8, 0]);
+        a.run(Command::NextSlide);
+        assert_eq!(a.current_path(), Some(path(1).as_path()));
+        // Si no hay otra disponible, se queda en ella.
+        let mut a = playing(0, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(a.run(Command::NextSlide).contains(&WAIT));
+        assert_eq!((shown(&a), a.playing()), (Some(0), true));
+    }
+
+    #[test]
+    fn leaving_the_slideshow_restores_the_window() {
+        for stop in [Command::Escape, Command::Fullscreen, Command::Slideshow(Instant::now())] {
+            let mut a = playing(3, &[]);
+            let e = a.run(stop);
+            assert!(!a.playing() && !a.fullscreen);
+            assert!(e.contains(&Effect::SetFullscreen(false)) && e.contains(&Effect::KeepAwake(false)));
+            assert!(a.run(Command::NextSlide).is_empty());
+            assert_eq!(shown(&a), Some(3));
+        }
+        // Si ya estaba a pantalla completa, sigue así.
+        let mut a = app(3, &[]);
+        a.run(Command::Fullscreen);
+        a.run(Command::Slideshow(Instant::now()));
+        let e = a.run(Command::Escape);
+        assert!(a.fullscreen && !a.playing() && e.contains(&Effect::KeepAwake(false)));
+    }
+
+    #[test]
+    fn slideshow_starts_fitted_and_needs_photos() {
+        let mut a = zoomed();
+        a.run(Command::Slideshow(Instant::now()));
+        assert!(a.view.fit);
+        let mut empty = App::new(FIT);
+        assert!(empty.run(Command::Slideshow(Instant::now())).is_empty());
+        assert!(!empty.playing());
     }
 }
