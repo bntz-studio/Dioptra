@@ -238,6 +238,7 @@ impl Viewer {
             maximized,
             fullscreen: app.fullscreen,
             filtered: app.filtered,
+            clipping: app.clipping,
             favorite: app.current_path().is_some_and(|p| app.store.favorite(p)),
             rows: app.info().map(ui::info_rows).unwrap_or_default(),
             histogram: app.info().map(|i| i.histogram.clone()),
@@ -566,7 +567,7 @@ fn paint(hwnd: HWND) {
             }
             let Some(r) = v.renderer.as_mut() else { return };
             r.set_screen(&v.screen);
-            match r.draw(&v.app.canvas, &v.app.view, v.app.turns(), overlay.as_ref()) {
+            match r.draw(&v.app.canvas, &v.app.view, v.app.turns(), v.app.clipping, overlay.as_ref()) {
                 Err(e) if is_lost(&e) => v.renderer = None,
                 _ => break,
             }
@@ -1011,6 +1012,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     VK_Z if ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Undo),
                     VK_C if ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Do(Action::CopyImage)),
                     VK_T if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleStrip),
+                    VK_L if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleClipping(Instant::now())),
                     VK_I if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleInfo),
                     VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
                     _ => {}

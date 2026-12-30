@@ -55,6 +55,8 @@ pub enum Command {
     Favorite,
     /// Muestra solo las favoritas de la carpeta, o vuelve a mostrar todas.
     ToggleFavorites(Instant),
+    /// Marca las luces quemadas y las sombras sin detalle, o deja de hacerlo.
+    ToggleClipping(Instant),
     /// Copia las favoritas de la carpeta a otra que elige el usuario.
     CopyFavorites(Instant),
     /// Quita la foto visible. Irá a la Papelera si no se deshace.
@@ -128,6 +130,8 @@ pub struct App {
     pub strip: bool,
     /// Solo se recorren las favoritas.
     pub filtered: bool,
+    /// Se marcan las luces quemadas y las sombras sin detalle.
+    pub clipping: bool,
     /// Últimos datos recibidos, que pueden ser de una foto anterior.
     info: Option<(PathBuf, Info)>,
     /// Foto cuyos datos ya se pidieron.
@@ -168,6 +172,7 @@ impl App {
             panel: false,
             strip: false,
             filtered: false,
+            clipping: false,
             info: None,
             asked: None,
             win: (1.0, 1.0),
@@ -319,6 +324,14 @@ impl App {
                 let mut effects = self.request();
                 effects.push(Effect::Redraw);
                 effects
+            }
+            Command::ToggleClipping(now) => {
+                self.clipping = !self.clipping;
+                if self.clipping {
+                    return self.run(Command::Notify(text::CLIPPING, now));
+                }
+                self.notice.take_if(|(t, _)| *t == text::CLIPPING);
+                vec![Effect::Redraw]
             }
             Command::CopyFavorites(now) => match self.favorites() {
                 none if none.is_empty() => self.run(Command::Notify(text::NO_FAVORITES, now)),
@@ -1720,5 +1733,20 @@ mod tests {
         assert!(!a.run(Command::Refreshed(folder(0..9, 3, &[]))).contains(&Effect::Redraw));
         assert!(a.run(Command::Refreshed(folder(0..12, 3, &[]))).contains(&Effect::Redraw));
         assert_eq!(names(&a).len(), 12);
+    }
+
+    #[test]
+    fn clipping_marks_stay_on_between_photos() {
+        let mut a = app(3, &[]);
+        let t = Instant::now();
+        assert!(a.run(Command::ToggleClipping(t)).contains(&Effect::Redraw));
+        assert_eq!((a.clipping, a.notice().map(|n| n.0)), (true, Some(text::CLIPPING)));
+        a.run(Command::Next);
+        a.run(Command::Open(path(7)));
+        assert!(a.clipping);
+        // Al quitarlas no hace falta explicar nada.
+        a.run(Command::Expire(t + NOTICE_TIME));
+        assert!(a.run(Command::ToggleClipping(t + NOTICE_TIME)).contains(&Effect::Redraw));
+        assert_eq!((a.clipping, a.notice()), (false, None));
     }
 }

@@ -38,6 +38,11 @@ pub const NO_FAVORITES: &str = "No hay favoritas en esta carpeta";
 pub const FAVORITES_COPIED: &str = "Favoritas copiadas";
 pub const FAVORITES_PARTIAL: &str = "No se copiaron todas las favoritas";
 pub const SAME_FOLDER: &str = "Las favoritas ya están en esa carpeta";
+pub const SHOW_CLIPPING: &str = "Marcar luces y sombras";
+/// Sustituye a la anterior mientras se marcan.
+pub const HIDE_CLIPPING: &str = "Quitar marcas";
+/// Explica los colores al activarlas.
+pub const CLIPPING: &str = "Rojo: quemado · Azul: sin detalle";
 pub const DEFAULT_APPS: &str = "Aplicaciones predeterminadas";
 /// Etiquetas del panel de información.
 pub const CAMERA: &str = "Cámara";

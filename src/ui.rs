@@ -172,6 +172,7 @@ pub fn labels(menu: Menu) -> Vec<&'static str> {
         Menu::More => vec![
             text::ONLY_FAVORITES,
             text::COPY_FAVORITES,
+            text::SHOW_CLIPPING,
             text::REVEAL,
             text::COPY_PATH,
             text::WALLPAPER,
@@ -186,6 +187,7 @@ pub fn more_command(item: usize, now: Instant) -> Option<Command> {
     Some(match labels(Menu::More).get(item).copied()? {
         text::ONLY_FAVORITES => Command::ToggleFavorites(now),
         text::COPY_FAVORITES => Command::CopyFavorites(now),
+        text::SHOW_CLIPPING => Command::ToggleClipping(now),
         text::REVEAL => Command::Do(Action::Reveal),
         text::COPY_PATH => Command::Do(Action::CopyPath),
         text::WALLPAPER => Command::Do(Action::Wallpaper),
@@ -259,7 +261,7 @@ impl Layout {
             Menu::More => (Control::More, 216.0),
         };
         let Some((_, anchor)) = self.items.iter().find(|(c, _)| *c == button) else { return };
-        let (pad, row, w) = (px(4.0), px(32.0), px(width));
+        let (pad, row, w) = (px(4.0), px(30.0), px(width));
         let h = row * count as f32 + pad * 2.0;
         let x = (anchor.x + (anchor.w - w) / 2.0).round().min(self.titlebar.w - px(8.0) - w);
         let panel = Rect { x, y: self.dock.y - px(8.0) - h, w, h };
@@ -896,7 +898,7 @@ mod tests {
                 let l = compose((win.0 * s, win.1 * s), s, &Parts { menu: Some(Menu::More), ..parts() });
                 let (r, rows) = l.menu.unwrap();
                 assert!(r.x >= 0.0 && r.x + r.w <= win.0 * s && r.y >= l.titlebar.h && r.y + r.h <= l.dock.y);
-                assert_eq!(rows.len(), 7);
+                assert_eq!(rows.len(), 8);
             }
         }
         let t = Instant::now();
@@ -905,6 +907,7 @@ mod tests {
             [
                 text::ONLY_FAVORITES,
                 text::COPY_FAVORITES,
+                text::SHOW_CLIPPING,
                 text::REVEAL,
                 text::COPY_PATH,
                 text::WALLPAPER,
@@ -914,12 +917,13 @@ mod tests {
         );
         assert!(matches!(more_command(0, t), Some(Command::ToggleFavorites(_))));
         assert!(matches!(more_command(1, t), Some(Command::CopyFavorites(_))));
-        assert!(matches!(more_command(2, t), Some(Command::Do(Action::Reveal))));
-        assert!(matches!(more_command(3, t), Some(Command::Do(Action::CopyPath))));
-        assert!(matches!(more_command(4, t), Some(Command::Do(Action::Wallpaper))));
-        assert!(matches!(more_command(5, t), Some(Command::Delete(_))));
-        assert!(matches!(more_command(6, t), Some(Command::Do(Action::DefaultApps))));
-        assert!(more_command(7, t).is_none());
+        assert!(matches!(more_command(2, t), Some(Command::ToggleClipping(_))));
+        assert!(matches!(more_command(3, t), Some(Command::Do(Action::Reveal))));
+        assert!(matches!(more_command(4, t), Some(Command::Do(Action::CopyPath))));
+        assert!(matches!(more_command(5, t), Some(Command::Do(Action::Wallpaper))));
+        assert!(matches!(more_command(6, t), Some(Command::Delete(_))));
+        assert!(matches!(more_command(7, t), Some(Command::Do(Action::DefaultApps))));
+        assert!(more_command(8, t).is_none());
     }
 
     #[test]

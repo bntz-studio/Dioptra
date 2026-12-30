@@ -185,3 +185,9 @@ Anterior y siguiente están siempre en los bordes y a la misma altura. Con el pa
 - **Tira:** con la tira a la vista, el gesto horizontal del panel táctil la recorre sin cambiar de foto; sobre ella también sirve la rueda vertical. Se detiene en los extremos y vuelve a su sitio al cambiar de foto.
 - **Zoom:** si la foto está ampliada, la siguiente se abre con el mismo zoom y la misma parte de la imagen. Ajustada, sigue ajustada. Abrir otro archivo empieza ajustado.
 - La última foto que se dejó ampliada se conserva completa (hasta 60 MP) para volver a ella al instante. Se libera al ajustar y pasar de foto.
+
+## Luces quemadas y sombras
+
+- `L` o el menú `…` marcan sobre la foto, en rojo, los píxeles con los tres canales a 252 o más y, en azul, los que los tienen a 3 o menos. Los transparentes no se marcan.
+- Se miran los colores del archivo, antes de adaptarlos a la pantalla. En un RAW es la vista previa de la cámara, no los datos del sensor.
+- Lo calcula la gráfica al dibujar y solo mientras está activado. Se mantiene al cambiar de foto y no se recuerda al cerrar. Nunca se escribe en la foto.

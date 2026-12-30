@@ -42,6 +42,8 @@ pub struct Renderer {
     size: (u32, u32),
     /// Foto ya copiada a la gráfica. Solo se guarda la visible.
     photo: Option<(Arc<Picture>, ID2D1Bitmap1)>,
+    /// Marcas de luces y sombras de esa foto, si están activadas.
+    marks: Option<Vec<ID2D1Image>>,
     thumbs: Uploaded,
     /// Colores de la pantalla en la que está la ventana.
     screen: Screen,
@@ -83,7 +85,7 @@ pub fn offscreen() -> Result<ID2D1DeviceContext> {
     }
 }
 
-fn bitmap_props(options: D2D1_BITMAP_OPTIONS, alpha: D2D1_ALPHA_MODE) -> D2D1_BITMAP_PROPERTIES1 {
+pub fn bitmap_props(options: D2D1_BITMAP_OPTIONS, alpha: D2D1_ALPHA_MODE) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha },
         dpiX: 96.0,
@@ -136,7 +138,7 @@ impl Renderer {
             let d2d = d2d.CreateDevice(&dxgi)?;
             let context = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
-            Ok(Renderer { hwnd, dxgi, gpu, d2d, context, swap, size: (0, 0), photo: None, thumbs: Vec::new(), screen: None, fonts: None })
+            Ok(Renderer { hwnd, dxgi, gpu, d2d, context, swap, size: (0, 0), photo: None, marks: None, thumbs: Vec::new(), screen: None, fonts: None })
         }
     }
 
@@ -181,26 +183,39 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&mut self, canvas: &Canvas, view: &View, turns: u8, overlay: Option<&Overlay>) -> Result<()> {
+    pub fn draw(&mut self, canvas: &Canvas, view: &View, turns: u8, clipping: bool, overlay: Option<&Overlay>) -> Result<()> {
         if !self.prepare()? {
             return Ok(());
         }
         let mut spare = false;
+        if clipping && self.marks.is_none() {
+            // Hacen falta los píxeles sin convertir, que no se guardan.
+            self.photo = None;
+        } else if !clipping && self.marks.take().is_some() {
+            spare = self.photo.as_ref().is_some_and(|(p, _)| p.bgra.len() > LARGE);
+        }
         let before = self.photo.as_ref().map_or(0, |(p, _)| p.bgra.len());
         match canvas {
             Canvas::Photo(p) if self.photo.as_ref().is_none_or(|(old, _)| !Arc::ptr_eq(old, p)) => {
                 let props = bitmap_props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
                 let size = D2D_SIZE_U { width: p.w, height: p.h };
                 self.photo = None;
+                self.marks = None;
                 // SAFETY: `bgra` contiene `h` filas de `w * 4` bytes.
                 let b = unsafe { self.context.CreateBitmap(size, Some(p.bgra.as_ptr().cast()), p.w * 4, &props)? };
                 let converted = color::convert(&self.context, &b, size, &p.color, &self.screen)?;
                 // La copia sin convertir sobra.
-                spare = converted.is_some() && p.bgra.len() > LARGE;
+                spare = converted.is_some() && p.bgra.len() > LARGE && !clipping;
+                if clipping {
+                    self.marks = Some(crate::clipping::marks(&self.context, &b)?);
+                }
                 self.photo = Some((p.clone(), converted.unwrap_or(b)));
             }
             Canvas::Photo(_) => {}
-            _ => self.photo = None,
+            _ => {
+                self.photo = None;
+                self.marks = None;
+            }
         }
         // SAFETY: llamadas de dibujo entre BeginDraw y EndDraw en el hilo de la ventana.
         unsafe {
@@ -258,6 +273,13 @@ impl Renderer {
         unsafe {
             self.context.SetTransform(&rotation(turns, center));
             self.context.DrawBitmap(bitmap, Some(&to), 1.0, mode, None, None);
+            if let Some(marks) = &self.marks {
+                let place = Matrix3x2 { m11: scale, m12: 0.0, m21: 0.0, m22: h / p.h as f32, m31: x, m32: y };
+                self.context.SetTransform(&(place * rotation(turns, center)));
+                for m in marks {
+                    self.context.DrawImage(m, None, None, mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                }
+            }
             self.context.SetTransform(&Matrix3x2::identity());
         }
     }
