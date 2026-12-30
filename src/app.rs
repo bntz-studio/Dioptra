@@ -2071,7 +2071,7 @@ mod tests {
         let mut a = app(5, &[]);
         a.on_done(done(5));
         let point = FocusPoint::sample();
-        a.on_info(path(5), Info { focus: Some(point), ..info() });
+        a.on_info(path(5), Info { focus: Some(point.clone()), ..info() });
         let t = Instant::now();
         assert!(a.focus_point().is_none(), "apagado");
         a.run(Command::ToggleFocus(t));

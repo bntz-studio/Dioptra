@@ -61,7 +61,7 @@ Get-FileHash .\Dioptra-Instalador.exe
 | `F5` | Presentación |
 | `T` | Tira de miniaturas |
 | `I` | Histograma y datos |
-| `E` o `F4` | Resaltar lo enfocado, en verde, y enmarcar el punto donde enfocó la cámara (Sony y muchos celulares) |
+| `E` o `F4` | Resaltar lo enfocado, en verde, y enmarcar el punto donde enfocó la cámara (Sony, Canon, Nikon, Lumix, Fujifilm y celulares que lo guardan) |
 | `L` | Marcar luces quemadas en rojo y sombras sin detalle en azul |
 | `R` | Rotar la vista 90° |
 | `S` / `Mayús+S` | Marcar como favorita / ver solo favoritas |

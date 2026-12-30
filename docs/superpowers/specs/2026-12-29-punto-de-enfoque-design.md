@@ -15,7 +15,15 @@
 - Las proporciones no coinciden con las registradas: la foto está recortada.
 - El punto es el centro exacto y no hay tamaño de área. Sony escribe el centro cuando no conoce el punto, así que no se puede distinguir.
 
-**Fuera de alcance:** otras marcas y deducir el punto a partir de la nitidez.
+**Otras marcas** (ampliación)
+
+- Canon: `AFInfo2` (0x26) o `AFInfo3` (0x3C), en JPEG, CR2 y CR3. Marca todas las zonas que lograron enfocar.
+- Nikon: `AFInfo2` (0xB7) de las Z y de las réflex en pantalla. Por el visor, las réflex solo guardan el número del punto; en modo automático, las Z tampoco guardan la posición.
+- Lumix: `AFPointPosition` (0x4D) y `AFAreaSize` (0xDE).
+- Fujifilm: `FocusPixel` (0x1023), en JPEG y RAF.
+- iPhone y Samsung: solo `SubjectArea`. Samsung no documenta otro dato.
+
+**Fuera de alcance:** otras marcas, situar los puntos numerados de las réflex Nikon y deducir el punto a partir de la nitidez.
 
 **Alternativas**
 

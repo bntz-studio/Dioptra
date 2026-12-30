@@ -1,9 +1,9 @@
 # Changelog · Cambios
 
-## Unreleased · Sin publicar
+## 0.3.0 · 2026-12-29
 
-- **English:** highlighting areas in focus (`E`) also frames the point where the camera focused, on Sony photos and phones that record it.
-- **Español:** al resaltar lo enfocado (`E`) también se enmarca el punto donde enfocó la cámara, en fotos de Sony y de celulares que lo guardan.
+- **English:** highlighting areas in focus (`E`) also frames the point where the camera focused, on photos from Sony, Canon, Nikon, Lumix, Fujifilm and phones that record it.
+- **Español:** al resaltar lo enfocado (`E`) también se enmarca el punto donde enfocó la cámara, en fotos de Sony, Canon, Nikon, Lumix, Fujifilm y de celulares que lo guardan.
 
 ## 0.2.0 · 2026-12-29
 

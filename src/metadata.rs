@@ -1,7 +1,7 @@
 //! Datos de la foto: EXIF, perfil de color e histograma.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use exif::{In, Tag, Value};
@@ -91,6 +91,17 @@ fn read(path: &Path) -> (Exif, Option<FocusPoint>) {
 
     let mut head = Vec::new();
     let _ = file.by_ref().take(RAW_HEAD).read_to_end(&mut head);
+    if head.get(4..12) == Some(b"ftypcrx ") {
+        return (Exif::default(), focus_point::read_cr3(&head));
+    }
+    // El RAW de Fujifilm guarda sus datos en el JPEG que lleva dentro.
+    if head.starts_with(b"FUJIFILMCCD-RAW ") {
+        let mut jpeg = Vec::new();
+        let start = be32(&head, 84).unwrap_or(0) as u64;
+        let _ = file.seek(SeekFrom::Start(start)).and_then(|_| file.take(RAW_HEAD).read_to_end(&mut jpeg));
+        let found = partial(reader.read_from_container(&mut Cursor::new(jpeg)));
+        return found.map(|e| (describe(&e), focus_point::read(&e))).unwrap_or_default();
+    }
     if head.starts_with(b"II*\0") || head.starts_with(b"MM\0*") {
         let found = partial(reader.read_raw(head)).map(|e| (describe(&e), focus_point::read(&e))).unwrap_or_default();
         if found.0.camera.is_some() && found.0.shutter.is_some() {
@@ -163,12 +174,12 @@ pub fn heif_profile(file: &[u8]) -> Option<&[u8]> {
     boxes(properties).filter(|(kind, _)| kind == b"colr").find_map(|(_, b)| b.strip_prefix(b"prof"))
 }
 
-fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+pub fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data).find(|(k, _)| k == kind).map(|(_, b)| b)
 }
 
 /// Recorre las cajas de un archivo ISO BMFF: tamaño, tipo y contenido.
-fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+pub fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     std::iter::from_fn(move || {
         let (size, head) = match be32(data, 0)? {
             0 => (data.len(), 8),
@@ -289,6 +300,25 @@ mod tests {
         ];
         assert_eq!(describe(&parse(&odd)), Exif::default());
         assert_eq!(read(Path::new("Z:/no/existe.jpg")), Default::default());
+    }
+
+    #[test]
+    fn reads_fujifilm_raw_from_its_jpeg() {
+        let jpeg = crate::decode::sample::with_orientation(b"\xFF\xD8\xFF\xD9", 6);
+        // Se cambia la orientación por un modelo de tres letras.
+        let at = jpeg.windows(2).position(|w| w == b"\x12\x01").unwrap();
+        let mut jpeg = jpeg;
+        jpeg[at..at + 12].copy_from_slice(b"\x10\x01\x02\0\x04\0\0\0XT5\0");
+        let mut raw = b"FUJIFILMCCD-RAW ".to_vec();
+        raw.resize(84, 0);
+        raw.extend(200u32.to_be_bytes());
+        raw.resize(200, 0);
+        raw.extend(jpeg);
+        let path = std::env::temp_dir().join(format!("dioptra-raf-{}.raf", std::process::id()));
+        std::fs::write(&path, raw).unwrap();
+        let found = read(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(found.0.camera, some("XT5"));
     }
 
     #[test]
