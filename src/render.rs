@@ -18,6 +18,7 @@ use windows_numerics::Matrix3x2;
 use crate::app::Canvas;
 use crate::color::{self, Screen};
 use crate::decode::Picture;
+use crate::focus_point::FocusPoint;
 use crate::overlay::{self, Fonts, Overlay, SECONDARY, Uploaded};
 use crate::text;
 use crate::view::View;
@@ -222,7 +223,15 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&mut self, canvas: &Canvas, view: &View, turns: u8, marks: Marks, overlay: Option<&Overlay>) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        canvas: &Canvas,
+        view: &View,
+        turns: u8,
+        marks: Marks,
+        focus: Option<&FocusPoint>,
+        overlay: Option<&Overlay>,
+    ) -> Result<()> {
         if !self.prepare()? {
             return Ok(());
         }
@@ -267,10 +276,7 @@ impl Renderer {
             self.context.BeginDraw();
             self.context.Clear(Some(&BACKGROUND));
             let drawn = match canvas {
-                Canvas::Photo(_) => {
-                    self.draw_photo(view, turns);
-                    Ok(())
-                }
+                Canvas::Photo(_) => self.draw_photo(view, turns, focus),
                 Canvas::Message(m) => self.draw_text(m),
                 Canvas::Empty => self.draw_text(text::EMPTY),
                 Canvas::Loading => Ok(()),
@@ -296,8 +302,8 @@ impl Renderer {
         Ok(())
     }
 
-    unsafe fn draw_photo(&self, view: &View, turns: u8) {
-        let Some((p, bitmap)) = &self.photo else { return };
+    unsafe fn draw_photo(&self, view: &View, turns: u8, focus: Option<&FocusPoint>) -> Result<()> {
+        let Some((p, bitmap)) = &self.photo else { return Ok(()) };
         let turned = turns % 2 == 1;
         let full = if turned { (p.full_h, p.full_w) } else { (p.full_w, p.full_h) };
         let (x, y, w, h) = view.rect(full, (self.size.0 as f32, self.size.1 as f32));
@@ -325,7 +331,13 @@ impl Renderer {
                     self.context.DrawImage(m, None, None, mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 }
             }
+            let mut drawn = Ok(());
+            if let Some(f) = focus {
+                self.context.SetTransform(&rotation(turns, center));
+                drawn = f.draw(&self.context, &to, GetDpiForWindow(self.hwnd) as f32 / 96.0);
+            }
             self.context.SetTransform(&Matrix3x2::identity());
+            drawn
         }
     }
 

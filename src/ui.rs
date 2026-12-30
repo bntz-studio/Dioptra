@@ -779,7 +779,7 @@ mod tests {
 
     #[test]
     fn info_rows_skip_missing_values() {
-        let rows = |exif| info_rows(&Info { exif, space: "sRGB".into(), histogram: None });
+        let rows = |exif| info_rows(&Info { exif, focus: None, space: "sRGB".into(), histogram: None });
         assert_eq!(rows(Exif { iso: Some("ISO 100".into()), ..Default::default() }), ["sRGB"]);
         let full = Exif { camera: Some("SONY ILCE-7M4".into()), lens: Some("24-70mm F2.8".into()), focal: Some("24 mm".into()), ..Default::default() };
         assert_eq!(rows(full.clone()), ["SONY ILCE-7M4", "24-70mm F2.8 · 24 mm", "sRGB"]);

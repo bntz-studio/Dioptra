@@ -130,6 +130,8 @@ texts! {
     HIDE_FOCUS = "Quitar resaltado", "Hide focus areas";
     /// Explica el color al activarlo.
     FOCUS = "Verde: zonas enfocadas", "Green: areas in focus";
+    /// Sustituye a la anterior si se sabe dónde enfocó la cámara.
+    FOCUS_POINT = "Verde: zonas enfocadas · Recuadro: punto de enfoque", "Green: areas in focus · Box: focus point";
     DEFAULT_APPS = "Aplicaciones predeterminadas", "Default apps";
     FULLSCREEN = "Pantalla completa", "Full screen";
     /// Sustituye a la anterior en pantalla completa.

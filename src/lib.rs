@@ -13,6 +13,7 @@ pub mod overlay;
 pub mod color;
 pub mod clipping;
 pub mod focus;
+pub mod focus_point;
 pub mod metadata;
 pub mod thumbs;
 pub mod store;

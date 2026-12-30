@@ -7,6 +7,7 @@ use std::path::Path;
 use exif::{In, Tag, Value};
 
 use crate::decode::{ColorSource, Picture};
+use crate::focus_point::{self, FocusPoint};
 
 /// Un RAW guarda sus datos al principio; así no se leen los 50 MB del archivo.
 const RAW_HEAD: u64 = 2 << 20;
@@ -33,6 +34,8 @@ pub struct Histogram {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Info {
     pub exif: Exif,
+    /// Dónde enfocó la cámara, si se sabe y la foto no está recortada.
+    pub focus: Option<FocusPoint>,
     pub space: String,
     /// `None` si no se pidió: contar todos los puntos cuesta más que leer el resto.
     pub histogram: Option<Histogram>,
@@ -78,8 +81,8 @@ fn describe(e: &exif::Exif) -> Exif {
     }
 }
 
-pub fn read_exif(path: &Path) -> Exif {
-    let Ok(file) = File::open(path) else { return Exif::default() };
+fn read(path: &Path) -> (Exif, Option<FocusPoint>) {
+    let Ok(file) = File::open(path) else { return Default::default() };
     let mut file = BufReader::new(file);
     let mut reader = exif::Reader::new();
     reader.continue_on_error(true);
@@ -89,15 +92,15 @@ pub fn read_exif(path: &Path) -> Exif {
     let mut head = Vec::new();
     let _ = file.by_ref().take(RAW_HEAD).read_to_end(&mut head);
     if head.starts_with(b"II*\0") || head.starts_with(b"MM\0*") {
-        let found = partial(reader.read_raw(head)).map(|e| describe(&e)).unwrap_or_default();
-        if found.camera.is_some() && found.shutter.is_some() {
+        let found = partial(reader.read_raw(head)).map(|e| (describe(&e), focus_point::read(&e))).unwrap_or_default();
+        if found.0.camera.is_some() && found.0.shutter.is_some() {
             return found;
         }
     }
     if file.seek(SeekFrom::Start(0)).is_err() {
-        return Exif::default();
+        return Default::default();
     }
-    partial(reader.read_from_container(&mut file)).map(|e| describe(&e)).unwrap_or_default()
+    partial(reader.read_from_container(&mut file)).map(|e| (describe(&e), focus_point::read(&e))).unwrap_or_default()
 }
 
 /// Las cámaras indican Adobe RGB así cuando no incrustan un perfil.
@@ -185,7 +188,9 @@ pub fn inspect(path: &Path, pic: &Picture, full: bool) -> Info {
         ColorSource::AdobeRgb => "Adobe RGB".into(),
         ColorSource::Icc(p) => profile_name(p).unwrap_or_else(|| "ICC".into()),
     };
-    Info { exif: read_exif(path), space, histogram: full.then(|| histogram(pic)) }
+    let (exif, focus) = read(path);
+    let focus = focus.filter(|f| f.fits(pic.full_w, pic.full_h));
+    Info { exif, focus, space, histogram: full.then(|| histogram(pic)) }
 }
 
 #[cfg(test)]
@@ -283,7 +288,7 @@ mod tests {
             (Tag::PhotographicSensitivity, Value::Short(vec![0])),
         ];
         assert_eq!(describe(&parse(&odd)), Exif::default());
-        assert_eq!(read_exif(Path::new("Z:/no/existe.jpg")), Exif::default());
+        assert_eq!(read(Path::new("Z:/no/existe.jpg")), Default::default());
     }
 
     #[test]

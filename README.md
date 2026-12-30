@@ -61,7 +61,7 @@ Get-FileHash .\Dioptra-Instalador.exe
 | `F5` | Slideshow |
 | `T` | Filmstrip |
 | `I` | Histogram and data |
-| `E` or `F4` | Highlight areas in focus, in green |
+| `E` or `F4` | Highlight areas in focus, in green, and frame the point where the camera focused (Sony and many phones) |
 | `L` | Mark blown highlights in red and shadows without detail in blue |
 | `R` | Rotate the view 90° |
 | `S` / `Shift+S` | Add to favorites / show favorites only |

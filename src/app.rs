@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::cache::{Cache, Key, wanted};
 use crate::decode::{DecodeError, Detail, Picture};
 use crate::folder::{Entry, Folder, same_path};
+use crate::focus_point::FocusPoint;
 use crate::metadata::Info;
 use crate::shell::{Action, RecycleError};
 use crate::store::{Shared, Store};
@@ -441,9 +442,10 @@ impl App {
             Command::ToggleFocus(now) => {
                 self.focus = !self.focus;
                 if self.focus {
-                    return self.run(Command::Notify(text::FOCUS, now));
+                    let known = self.focus_point().is_some();
+                    return self.run(Command::Notify(if known { text::FOCUS_POINT } else { text::FOCUS }, now));
                 }
-                self.notice.take_if(|(t, _)| *t == text::FOCUS);
+                self.notice.take_if(|(t, _)| [text::FOCUS, text::FOCUS_POINT].contains(t));
                 vec![Effect::Redraw]
             }
             Command::ToggleClipping(now) => {
@@ -910,6 +912,11 @@ impl App {
     pub fn info(&self) -> Option<&Info> {
         let shown = &self.shown.as_ref()?.path;
         self.info.as_ref().filter(|(p, _)| p == shown).map(|(_, i)| i)
+    }
+
+    /// Dónde enfocó la cámara, si hay que mostrarlo.
+    pub fn focus_point(&self) -> Option<&FocusPoint> {
+        self.info().filter(|_| self.focus)?.focus.as_ref()
     }
 
     pub fn on_done(&mut self, done: Done) -> Vec<Effect> {
@@ -2057,6 +2064,22 @@ mod tests {
         assert_eq!((a.focus, a.clipping, a.notice().map(|n| n.0)), (true, true, Some(text::FOCUS)));
         assert!(a.run(Command::ToggleFocus(t)).contains(&Effect::Redraw));
         assert_eq!((a.focus, a.clipping, a.notice()), (false, true, None));
+    }
+
+    #[test]
+    fn focus_point_belongs_to_the_visible_photo() {
+        let mut a = app(5, &[]);
+        a.on_done(done(5));
+        let point = FocusPoint::sample();
+        a.on_info(path(5), Info { focus: Some(point), ..info() });
+        let t = Instant::now();
+        assert!(a.focus_point().is_none(), "apagado");
+        a.run(Command::ToggleFocus(t));
+        assert_eq!((a.focus_point(), a.notice().map(|n| n.0)), (Some(&point), Some(text::FOCUS_POINT)));
+        a.run(Command::Next);
+        assert!(a.focus_point().is_none());
+        a.run(Command::ToggleFocus(t));
+        assert_eq!(a.notice(), None);
     }
 
     fn launched(e: &[Effect]) -> Vec<PathBuf> {

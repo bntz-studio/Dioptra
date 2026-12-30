@@ -630,7 +630,7 @@ fn paint(hwnd: HWND) {
             let Some(r) = v.renderer.as_mut() else { return };
             r.set_screen(&v.screen);
             let marks = Marks { clipping: v.app.clipping, focus: v.app.focus };
-            match r.draw(&v.app.canvas, &v.app.view, v.app.turns(), marks, overlay.as_ref()) {
+            match r.draw(&v.app.canvas, &v.app.view, v.app.turns(), marks, v.app.focus_point(), overlay.as_ref()) {
                 Err(e) if is_lost(&e) => v.renderer = None,
                 _ => break,
             }

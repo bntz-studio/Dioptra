@@ -1,5 +1,10 @@
 # Changelog · Cambios
 
+## Unreleased · Sin publicar
+
+- **English:** highlighting areas in focus (`E`) also frames the point where the camera focused, on Sony photos and phones that record it.
+- **Español:** al resaltar lo enfocado (`E`) también se enmarca el punto donde enfocó la cámara, en fotos de Sony y de celulares que lo guardan.
+
 ## 0.2.0 · 2026-12-29
 
 - **English:** the app and the installer are now available in English. New installations follow the Windows language, existing ones stay in Spanish, and the `…` menu switches between them.
