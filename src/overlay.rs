@@ -13,7 +13,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::decode::Picture;
 use crate::metadata::Histogram;
 use crate::text;
-use crate::ui::{Control, Hit, Layout, Menu, Rect, labels};
+use crate::ui::{Control, Hit, Layout, Menu, Rect, Title, labels, shortcut};
 
 /// Todo lo que hace falta para dibujar un fotograma de los controles.
 pub struct Overlay {
@@ -23,13 +23,14 @@ pub struct Overlay {
     pub arrows: [f32; 2],
     pub scale: f32,
     pub hover: Option<Hit>,
-    /// Texto y cuántos caracteres del principio son el nombre.
-    pub title: (String, usize),
+    pub title: Title,
     pub counter: String,
     pub zoom: String,
     pub menu: Option<Menu>,
     /// Texto del aviso.
     pub notice: &'static str,
+    /// La foto se ve entera.
+    pub fit: bool,
     /// Fila del menú de zoom que corresponde al zoom actual.
     pub level: Option<usize>,
     pub maximized: bool,
@@ -45,17 +46,28 @@ pub struct Overlay {
     pub by_date: bool,
     /// Hay una presentación en marcha.
     pub playing: bool,
-    /// Etiquetas y valores del panel de información.
-    pub rows: Vec<(&'static str, String)>,
+    /// Líneas bajo el histograma.
+    pub rows: Vec<String>,
     pub histogram: Option<Histogram>,
     pub thumbs: Vec<Thumb>,
 }
 
 impl Overlay {
+    /// El botón corresponde a algo que está activado.
+    fn active(&self, c: Control) -> bool {
+        match c {
+            Control::Fit => self.fit,
+            Control::Focus => self.focus,
+            Control::Clipping => self.clipping,
+            Control::Info => self.layout.panel.is_some(),
+            _ => false,
+        }
+    }
     fn level(&self, c: Control) -> f32 {
         match c {
             Control::Prev => self.arrows[0],
             Control::Next => self.arrows[1],
+            c if self.layout.off.contains(&c) => 0.35,
             _ => 1.0,
         }
     }
@@ -79,13 +91,16 @@ const fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
         a,
     }
 }
-const SURFACE: D2D1_COLOR_F = color(0x1E1E1E, 0.72);
-const BORDER: D2D1_COLOR_F = color(0xFFFFFF, 0.08);
+const SURFACE: D2D1_COLOR_F = color(0x18191D, 0.80);
+const BORDER: D2D1_COLOR_F = color(0xFFFFFF, 0.11);
 const HOVER: D2D1_COLOR_F = color(0xFFFFFF, 0.10);
 const PRESSABLE_HOVER: D2D1_COLOR_F = color(0xFFFFFF, 0.20);
 const CLOSE_HOVER: D2D1_COLOR_F = color(0xC42B1C, 1.0);
 const ACTIVE: D2D1_COLOR_F = color(0xF3F3F3, 1.0);
 pub const SECONDARY: D2D1_COLOR_F = color(0x9E9E9E, 1.0);
+/// Texto de lo que no se deshace a la ligera.
+const WARNING: D2D1_COLOR_F = color(0xFF8A80, 1.0);
+const BADGE: D2D1_COLOR_F = color(0xFFFFFF, 0.14);
 const RED: D2D1_COLOR_F = color(0xE5484D, 0.42);
 const GREEN: D2D1_COLOR_F = color(0x46A758, 0.42);
 const BLUE: D2D1_COLOR_F = color(0x3E82F7, 0.42);
@@ -97,6 +112,8 @@ pub struct Fonts {
     pub message: IDWriteTextFormat,
     title: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    /// Atajos del menú.
+    trailing: IDWriteTextFormat,
     icons: IDWriteTextFormat,
 }
 
@@ -122,12 +139,14 @@ impl Fonts {
             };
             let text = w!("Segoe UI Variable Text");
             let (message, title, small) = (format(text, 14.0)?, format(text, 12.0)?, format(text, 12.0)?);
+            let trailing = format(text, 12.0)?;
+            trailing.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
             let icons = format(w!("Segoe Fluent Icons"), 14.0)?;
             title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
             let dots = factory.CreateEllipsisTrimmingSign(&title)?;
             let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
             title.SetTrimming(&trim, &dots)?;
-            Ok(Fonts { factory, message, title, small, icons })
+            Ok(Fonts { factory, message, title, small, trailing, icons })
         }
     }
 }
@@ -142,24 +161,27 @@ fn strokes(c: Control, o: &Overlay) -> &'static [&'static [(f32, f32)]] {
         ],
         Control::Maximize => &[&[(3.5, 3.5), (12.5, 3.5), (12.5, 12.5), (3.5, 12.5), (3.5, 3.5)]],
         Control::CloseWindow => &[&[(3.5, 3.5), (12.5, 12.5)], &[(12.5, 3.5), (3.5, 12.5)]],
-        Control::Prev => &[&[(10.0, 2.5), (4.5, 8.0), (10.0, 13.5)]],
-        Control::Next => &[&[(6.0, 2.5), (11.5, 8.0), (6.0, 13.5)]],
+        Control::Prev | Control::Back => &[&[(10.0, 2.5), (4.5, 8.0), (10.0, 13.5)]],
+        Control::Next | Control::Forward => &[&[(6.0, 2.5), (11.5, 8.0), (6.0, 13.5)]],
         Control::ZoomOut => &[&[(3.0, 8.0), (13.0, 8.0)]],
         Control::ZoomIn => &[&[(3.0, 8.0), (13.0, 8.0)], &[(8.0, 3.0), (8.0, 13.0)]],
-        Control::Fullscreen if o.fullscreen => &[
-            &[(6.0, 2.5), (6.0, 6.0), (2.5, 6.0)],
-            &[(10.0, 2.5), (10.0, 6.0), (13.5, 6.0)],
-            &[(10.0, 13.5), (10.0, 10.0), (13.5, 10.0)],
-            &[(6.0, 13.5), (6.0, 10.0), (2.5, 10.0)],
-        ],
-        Control::Fullscreen => &[
+        Control::Focus => &[
             &[(2.5, 6.0), (2.5, 2.5), (6.0, 2.5)],
             &[(10.0, 2.5), (13.5, 2.5), (13.5, 6.0)],
             &[(13.5, 10.0), (13.5, 13.5), (10.0, 13.5)],
             &[(6.0, 13.5), (2.5, 13.5), (2.5, 10.0)],
         ],
+        // Media esfera oscura y media clara: las líneas la rellenan.
+        Control::Clipping => &[
+            &[(8.0, 1.8), (8.0, 14.2)],
+            &[(9.0, 1.9), (9.0, 14.1)],
+            &[(10.0, 2.3), (10.0, 13.7)],
+            &[(11.0, 2.8), (11.0, 13.2)],
+            &[(12.0, 3.6), (12.0, 12.4)],
+            &[(13.0, 4.8), (13.0, 11.2)],
+        ],
         Control::Info => &[&[(8.0, 7.0), (8.0, 11.5)], &[(8.0, 4.5), (8.0, 4.6)]],
-        Control::ZoomMenu | Control::Rotate | Control::Favorite | Control::More => &[],
+        Control::ZoomMenu | Control::Fit | Control::Share | Control::Rotate | Control::Favorite | Control::More => &[],
     }
 }
 
@@ -219,20 +241,30 @@ impl Painter<'_> {
         };
     }
 
+    /// Nombre, etiqueta RAW y datos, en una línea. Si no cabe, se acortan los datos y luego el nombre.
     unsafe fn title(&self) -> Result<()> {
         let o = self.o;
-        let margin = (14.0 * o.scale).round();
-        let right = o.layout.items.iter().filter(|(_, r)| r.y == 0.0).map(|(_, r)| r.x).fold(f32::MAX, f32::min);
+        let px = |v: f32| (v * o.scale).round();
         let bar = o.layout.titlebar;
-        let text = HSTRING::from(o.title.0.as_str());
-        let name: usize = o.title.0.chars().take(o.title.1).map(char::len_utf16).sum();
+        let right = o.layout.items.iter().filter(|(_, r)| r.y == 0.0).map(|(_, r)| r.x).fold(bar.w, f32::min) - px(14.0);
+        let line = |s: &str, x: f32, c: &D2D1_COLOR_F| unsafe {
+            let l = self.fonts.factory.CreateTextLayout(&HSTRING::from(s), &self.fonts.title, (right - x).max(1.0), bar.h)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            self.ctx.DrawTextLayout(Vector2 { x, y: 0.0 }, &l, self.with(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            Result::Ok(x + m.width.ceil())
+        };
         unsafe {
-            let width = (right.min(bar.w) - margin * 2.0).max(1.0);
-            let l = self.fonts.factory.CreateTextLayout(&text, &self.fonts.title, width, bar.h)?;
-            let bright = self.ctx.CreateSolidColorBrush(&ACTIVE, None)?;
-            l.SetDrawingEffect(&bright, DWRITE_TEXT_RANGE { startPosition: 0, length: name as u32 })?;
-            let at = Vector2 { x: margin, y: 0.0 };
-            self.ctx.DrawTextLayout(at, &l, self.with(&SECONDARY), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            let mut x = line(&o.title.name, px(14.0), &ACTIVE)? + px(10.0);
+            let badge = Rect { x, y: ((bar.h - px(17.0)) / 2.0).round(), w: px(36.0), h: px(17.0) };
+            if o.title.raw && badge.x + badge.w < right {
+                self.ctx.FillRoundedRectangle(&rounded(badge, 4.0 * o.scale), self.with(&BADGE));
+                self.text(text::RAW, badge, &ACTIVE);
+                x += badge.w + px(10.0);
+            }
+            if !o.title.rest.is_empty() && x + px(30.0) < right {
+                line(&o.title.rest, x, &SECONDARY)?;
+            }
         }
         Ok(())
     }
@@ -241,10 +273,13 @@ impl Painter<'_> {
         let o = self.o;
         let hot = o.hover == Some(Hit::Control(c));
         unsafe {
+            if o.active(c) {
+                self.ctx.FillRoundedRectangle(&rounded(r, 6.0 * o.scale), self.with(&HOVER));
+            }
             if hot {
                 let (fill, radius) = match c {
                     Control::CloseWindow => (&CLOSE_HOVER, 0.0),
-                    Control::Minimize | Control::Maximize => (&HOVER, 0.0),
+                    Control::Minimize | Control::Maximize | Control::Share => (&HOVER, 0.0),
                     Control::Prev | Control::Next => (&HOVER, r.w / 2.0),
                     _ => (&HOVER, 6.0 * o.scale),
                 };
@@ -254,7 +289,12 @@ impl Painter<'_> {
                 self.text(&o.zoom, r, &ACTIVE);
                 return;
             }
+            if c == Control::Fit {
+                self.text(text::FIT, r, &ACTIVE);
+                return;
+            }
             let glyph = match c {
+                Control::Share => "\u{E72D}",
                 Control::Rotate => "\u{E7AD}",
                 Control::Favorite if o.favorite => "\u{E735}",
                 Control::Favorite => "\u{E734}",
@@ -275,7 +315,11 @@ impl Painter<'_> {
                     self.ctx.DrawLine(point(s[0]), point(s[1]), brush, 1.2 * o.scale, &self.round);
                 }
             }
-            if c == Control::Info {
+            if c == Control::Focus {
+                let dot = D2D1_ELLIPSE { point: point((8.0, 8.0)), radiusX: size * 0.13, radiusY: size * 0.13 };
+                self.ctx.FillEllipse(&dot, brush);
+            }
+            if matches!(c, Control::Info | Control::Clipping) {
                 let r = size * 0.42;
                 let circle = D2D1_ELLIPSE { point: point((8.0, 8.0)), radiusX: r, radiusY: r };
                 self.ctx.DrawEllipse(&circle, brush, 1.2 * o.scale, None);
@@ -447,12 +491,9 @@ impl Painter<'_> {
 
     unsafe fn info(&self) -> Result<()> {
         let Some(p) = &self.o.layout.panel else { return Ok(()) };
-        let label = (76.0 * self.o.scale).round();
         unsafe {
-            for (r, (name, value)) in p.rows.iter().zip(&self.o.rows) {
-                self.text_in(&self.fonts.title, name, Rect { w: label, ..*r }, &SECONDARY);
-                let value_at = Rect { x: r.x + label, w: r.w - label, ..*r };
-                self.text_in(&self.fonts.title, value, value_at, &ACTIVE);
+            for (i, (r, line)) in p.rows.iter().zip(&self.o.rows).enumerate() {
+                self.text_in(&self.fonts.title, line, *r, if i == 0 { &ACTIVE } else { &SECONDARY });
             }
             self.o.histogram.as_ref().map_or(Ok(()), |h| self.histogram(h, p.histogram))
         }
@@ -469,9 +510,6 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
             .filter(|(c, _)| matches!(c, Control::Prev | Control::Next) && o.level(*c) > 0.0)
             .map(|(_, r)| (*r, r.w / 2.0)),
     );
-    if !o.counter.is_empty() {
-        panels.push((l.counter, l.counter.h / 2.0));
-    }
     if l.dock.w > 0.0 {
         panels.push((l.dock, 10.0 * o.scale));
     }
@@ -481,10 +519,11 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
     if o.opacity == 0.0 {
         panels.clear();
     }
-    // Lo que el usuario abrió no se desvanece con los controles.
-    let fixed = l.panel.as_ref().map(|p| (p.rect, 10.0 * o.scale));
+    // La tarjeta se desvanece con los controles, pero va debajo del menú.
     let chrome = panels.len();
-    panels.extend(fixed);
+    panels.extend(l.panel.as_ref().filter(|_| o.opacity > 0.0).map(|p| (p.rect, 10.0 * o.scale)));
+    let card = panels.len();
+    // Lo que el usuario abrió no se desvanece.
     panels.extend(l.strip.as_ref().map(|s| (s.rect, 0.0)));
     panels.extend(l.toast.as_ref().map(|t| (t.rect, 10.0 * o.scale)));
     // SAFETY: todos los objetos pertenecen al mismo dispositivo y viven durante la llamada.
@@ -537,10 +576,12 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
             fonts,
             o,
         };
-        for ((r, radius), image) in panels.iter().zip(&blurred).skip(chrome) {
+        for ((r, radius), image) in panels.iter().zip(&blurred).take(card).skip(chrome) {
+            p.faded(*r, o.opacity, || p.surface(*r, *radius, image).and_then(|()| p.info()))?;
+        }
+        for ((r, radius), image) in panels.iter().zip(&blurred).skip(card) {
             p.surface(*r, *radius, image)?;
         }
-        p.info()?;
         p.strip(uploaded)?;
         p.toast();
         if chrome == 0 {
@@ -565,12 +606,17 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
         for r in &l.separators {
             ctx.FillRectangle(&rectf(*r), p.with(&BORDER));
         }
-        if !o.counter.is_empty() {
-            p.text(&o.counter, l.counter, &SECONDARY);
+        if !o.counter.is_empty() && l.counter.w > 0.0 {
+            p.text(&o.counter, l.counter, &ACTIVE);
+        }
+        for r in &l.menu_lines {
+            ctx.FillRectangle(&rectf(*r), p.with(&BORDER));
         }
         if let (Some((_, rows)), Some(menu)) = (&l.menu, o.menu) {
             for (i, (r, label)) in rows.iter().zip(labels(menu)).enumerate() {
                 let label = match label {
+                    text::FULLSCREEN if o.fullscreen => text::END_FULLSCREEN,
+                    text::MARK_FAVORITE if o.favorite => text::UNMARK_FAVORITE,
                     text::ONLY_FAVORITES if o.filtered => text::ALL_PHOTOS,
                     text::SLIDESHOW if o.playing => text::END_SLIDESHOW,
                     text::SORT_BY_DATE if o.by_date => text::SORT_BY_NAME,
@@ -584,7 +630,9 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
                 }
                 if menu == Menu::More {
                     let pad = (10.0 * o.scale).round();
-                    p.text_in(&fonts.title, label, Rect { x: r.x + pad, w: r.w - pad * 2.0, ..*r }, &ACTIVE);
+                    let inner = Rect { x: r.x + pad, w: r.w - pad * 2.0, ..*r };
+                    p.text_in(&fonts.title, label, inner, if label == text::DELETE { &WARNING } else { &ACTIVE });
+                    p.text_in(&fonts.trailing, shortcut(i), inner, &SECONDARY);
                 } else {
                     p.text(label, *r, if hot || o.level == Some(i) { &ACTIVE } else { &SECONDARY });
                 }

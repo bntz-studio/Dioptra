@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::app::{Command, Point};
-use crate::metadata::Info;
+use crate::metadata::{Exif, Info};
 use crate::shell::Action;
 use crate::text;
 
@@ -16,8 +16,10 @@ const EDGE: f32 = 4.0;
 const FADE: Duration = Duration::from_millis(300);
 /// Lo que tarda una flecha en aparecer o irse.
 const ARROW_FADE: Duration = Duration::from_millis(150);
-/// Datos que puede llegar a mostrar el panel.
-const MAX_ROWS: usize = 7;
+/// Líneas que puede llegar a mostrar la tarjeta del histograma.
+pub const MAX_ROWS: usize = 3;
+/// Archivos de cámara sin procesar.
+const RAW: [&str; 10] = ["arw", "cr2", "cr3", "dng", "nef", "orf", "pef", "raf", "rw2", "srw"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -44,14 +46,22 @@ pub enum Control {
     Minimize,
     Maximize,
     CloseWindow,
+    Share,
+    /// Flechas a los lados de la foto.
     Prev,
     Next,
+    /// Flechas de la barra inferior.
+    Back,
+    Forward,
     ZoomOut,
     ZoomMenu,
     ZoomIn,
+    /// Alterna entre ajustar y 100 %.
+    Fit,
     Rotate,
     Favorite,
-    Fullscreen,
+    Focus,
+    Clipping,
     Info,
     /// Menú `…`.
     More,
@@ -85,6 +95,8 @@ pub struct Toast {
 pub struct Parts {
     /// Hay una foto en el lienzo.
     pub photo: bool,
+    /// Hay una carpeta que recorrer, aunque su foto aún no se vea.
+    pub folder: bool,
     pub prev: bool,
     pub next: bool,
     pub fullscreen: bool,
@@ -107,8 +119,21 @@ pub fn compose(win: Point, scale: f32, p: &Parts) -> Layout {
         Control::Next => p.next,
         Control::Minimize | Control::Maximize => !p.fullscreen,
         Control::CloseWindow => true,
-        _ => p.photo,
+        Control::Share => p.photo,
+        _ => p.photo || p.folder,
     });
+    if p.fullscreen {
+        // Sin los otros botones de la ventana, queda junto a cerrar.
+        l.items.iter_mut().filter(|(c, _)| *c == Control::Share).for_each(|(_, r)| r.x += r.w * 2.0);
+    }
+    // Mientras carga una foto la barra sigue en su sitio, para poder seguir pasando.
+    let dock = l.dock;
+    let off = l.items.iter().filter(|(c, r)| match c {
+        Control::Back => !p.prev,
+        Control::Forward => !p.next,
+        _ => !p.photo && dock.contains((r.x, r.y)),
+    });
+    l.off = off.map(|(c, _)| *c).collect();
     if let Some((index, count)) = p.strip {
         l.add_strip(index, count, p.scroll, scale);
     }
@@ -122,8 +147,9 @@ pub fn compose(win: Point, scale: f32, p: &Parts) -> Layout {
         l.add_menu(m, scale);
     }
     // Al final: lo demás se coloca respecto a la barra aunque no se vea.
-    if !p.photo {
+    if !p.photo && !p.folder {
         l.dock = Default::default();
+        l.counter = Default::default();
         l.separators.clear();
     }
     l
@@ -132,12 +158,16 @@ pub fn compose(win: Point, scale: f32, p: &Parts) -> Layout {
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub items: Vec<(Control, Rect)>,
+    /// Controles a la vista que ahora no hacen nada.
+    pub off: Vec<Control>,
     pub titlebar: Rect,
     pub counter: Rect,
     pub dock: Rect,
     /// Líneas verticales entre grupos de la barra inferior.
     pub separators: Vec<Rect>,
     pub menu: Option<(Rect, Vec<Rect>)>,
+    /// Líneas entre los grupos del menú.
+    pub menu_lines: Vec<Rect>,
     pub panel: Option<Panel>,
     pub strip: Option<Strip>,
     pub toast: Option<Toast>,
@@ -155,7 +185,7 @@ pub struct Strip {
 pub struct Panel {
     pub rect: Rect,
     pub histogram: Rect,
-    /// Una línea por dato; en ventanas pequeñas caben menos.
+    /// Cámara, objetivo y color; en ventanas pequeñas caben menos.
     pub rows: Vec<Rect>,
 }
 
@@ -166,29 +196,33 @@ pub fn zoom_command(item: usize) -> Command {
     ZOOM_LEVELS.get(item).and_then(|l| l.1).map_or(Command::Fit, Command::ZoomTo)
 }
 
+/// Grupos del menú `…`: cada opción con su atajo.
+const MORE: [&[(&str, &str)]; 5] = [
+    &[(text::SLIDESHOW, "F5"), (text::FULLSCREEN, "F11")],
+    &[(text::MARK_FAVORITE, "S"), (text::ONLY_FAVORITES, "Mayús+S"), (text::COPY_FAVORITES, "")],
+    &[(text::SHOW_FOCUS, "E"), (text::SHOW_CLIPPING, "L"), (text::SORT_BY_DATE, "")],
+    &[(text::REVEAL, "Ctrl+Mayús+E"), (text::COPY_PATH, ""), (text::WALLPAPER, ""), (text::DEFAULT_APPS, "")],
+    &[(text::DELETE, "Supr")],
+];
+
 pub fn labels(menu: Menu) -> Vec<&'static str> {
     match menu {
         Menu::Zoom => ZOOM_LEVELS.iter().map(|l| l.0).collect(),
-        Menu::More => vec![
-            text::SLIDESHOW,
-            text::ONLY_FAVORITES,
-            text::COPY_FAVORITES,
-            text::SORT_BY_DATE,
-            text::SHOW_CLIPPING,
-            text::SHOW_FOCUS,
-            text::REVEAL,
-            text::COPY_PATH,
-            text::WALLPAPER,
-            text::DELETE,
-            text::DEFAULT_APPS,
-        ],
+        Menu::More => MORE.iter().copied().flatten().map(|l| l.0).collect(),
     }
+}
+
+/// Atajo de una fila del menú `…`, o vacío.
+pub fn shortcut(item: usize) -> &'static str {
+    MORE.iter().copied().flatten().nth(item).map_or("", |l| l.1)
 }
 
 /// Orden de cada fila del menú `…`.
 pub fn more_command(item: usize, now: Instant) -> Option<Command> {
     Some(match labels(Menu::More).get(item).copied()? {
         text::SLIDESHOW => Command::Slideshow(now),
+        text::FULLSCREEN => Command::Fullscreen,
+        text::MARK_FAVORITE => Command::Favorite,
         text::ONLY_FAVORITES => Command::ToggleFavorites(now),
         text::COPY_FAVORITES => Command::CopyFavorites(now),
         text::SORT_BY_DATE => Command::ToggleOrder(now),
@@ -207,7 +241,7 @@ pub fn layout(win: Point, scale: f32) -> Layout {
     let px = |v: f32| (v * scale).round();
     let titlebar = Rect { x: 0.0, y: 0.0, w: win.0, h: px(32.0) };
     let mut items = Vec::new();
-    for (i, c) in [Control::CloseWindow, Control::Maximize, Control::Minimize].into_iter().enumerate() {
+    for (i, c) in [Control::CloseWindow, Control::Maximize, Control::Minimize, Control::Share].into_iter().enumerate() {
         items.push((c, Rect { x: win.0 - px(46.0) * (i + 1) as f32, y: 0.0, w: px(46.0), h: titlebar.h }));
     }
 
@@ -216,29 +250,43 @@ pub fn layout(win: Point, scale: f32) -> Layout {
     items.push((Control::Prev, Rect { x: side, y, w: round, h: round }));
     items.push((Control::Next, Rect { x: win.0 - side - round, y, w: round, h: round }));
 
-    // `None` separa grupos.
-    let dock_items = [
-        Some((Control::ZoomOut, 36.0)),
-        Some((Control::ZoomMenu, 64.0)),
-        Some((Control::ZoomIn, 36.0)),
+    // `None` separa grupos. Lo que no cabe en una ventana estrecha sigue en el menú y en el teclado.
+    let all = [
+        Some((Control::Back, 32.0)),
+        Some((Control::Forward, 32.0)),
+        None,
+        Some((Control::ZoomOut, 32.0)),
+        Some((Control::ZoomMenu, 52.0)),
+        Some((Control::ZoomIn, 32.0)),
+        Some((Control::Fit, 60.0)),
         None,
         Some((Control::Rotate, 36.0)),
         Some((Control::Favorite, 36.0)),
-        Some((Control::Fullscreen, 36.0)),
+        Some((Control::Focus, 36.0)),
+        Some((Control::Clipping, 36.0)),
         Some((Control::Info, 36.0)),
         Some((Control::More, 36.0)),
     ];
-    let (pad, gap) = (px(4.0), px(9.0));
-    let width = dock_items.iter().map(|i| i.map_or(gap, |(_, w)| px(w))).sum::<f32>() + pad * 2.0;
+    let (pad, gap, count) = (px(4.0), px(9.0), px(92.0));
+    let width = |items: &[Option<(Control, f32)>]| {
+        items.iter().map(|i| i.map_or(gap, |(_, w)| px(w))).sum::<f32>() + count + pad * 2.0
+    };
+    let mut dock_items = all.to_vec();
+    if width(&all) > win.0 - px(24.0) {
+        dock_items.retain(|i| !matches!(i, Some((Control::Fit | Control::Focus | Control::Clipping, _))));
+    }
+    let width = width(&dock_items);
     let h = px(36.0) + pad * 2.0;
     let dock = Rect { x: ((win.0 - width) / 2.0).round(), y: win.1 - px(16.0) - h, w: width, h };
+    // Entre las dos flechas.
+    let counter = Rect { x: dock.x + pad + px(32.0), y: dock.y + pad, w: count, h: px(36.0) };
     let mut separators = Vec::new();
     let mut x = dock.x + pad;
     for item in dock_items {
         match item {
             Some((c, w)) => {
                 items.push((c, Rect { x, y: dock.y + pad, w: px(w), h: px(36.0) }));
-                x += px(w);
+                x += px(w) + if c == Control::Back { count } else { 0.0 };
             }
             None => {
                 let line = px(1.0).max(1.0);
@@ -248,34 +296,56 @@ pub fn layout(win: Point, scale: f32) -> Layout {
         }
     }
 
-    let size = (px(96.0), px(28.0));
-    let mut counter =
-        Rect { x: px(16.0), y: (dock.y + (dock.h - size.1) / 2.0).round(), w: size.0, h: size.1 };
-    if counter.x + counter.w + px(8.0) > dock.x {
-        counter.y = dock.y - size.1 - px(8.0);
-    }
-    Layout { items, titlebar, counter, dock, separators, menu: None, panel: None, strip: None, toast: None }
+    Layout { items, off: Vec::new(), titlebar, counter, dock, separators, menu: None, menu_lines: Vec::new(), panel: None, strip: None, toast: None }
 }
 
 impl Layout {
-    /// Añade un menú sobre su botón.
+    /// Añade un menú sobre su botón. En una ventana muy baja tapa la barra, para que quepan todas las filas.
     pub fn add_menu(&mut self, menu: Menu, scale: f32) {
         let count = labels(menu).len();
         let px = |v: f32| (v * scale).round();
         let (button, width) = match menu {
             Menu::Zoom => (Control::ZoomMenu, 112.0),
-            Menu::More => (Control::More, 216.0),
+            Menu::More => (Control::More, 300.0),
         };
         let Some((_, anchor)) = self.items.iter().find(|(c, _)| *c == button) else { return };
         let (pad, w) = (px(4.0), px(width));
-        // En una ventana muy baja las filas se juntan para que quepan todas.
-        let room = self.dock.y - self.titlebar.h - px(8.0) - pad * 2.0;
-        let row = px(30.0).min((room / count as f32).floor());
-        let h = row * count as f32 + pad * 2.0;
+        // Primera fila de cada grupo, menos el primero.
+        let mut starts = Vec::new();
+        if menu == Menu::More {
+            let ends = MORE.iter().scan(0, |n, g| {
+                *n += g.len();
+                Some(*n)
+            });
+            starts.extend(ends.take(MORE.len() - 1));
+        }
+        let top = self.titlebar.h + pad * 2.0;
+        let fit = |bottom: f32, gap: f32| {
+            let room = bottom - top - gap * starts.len() as f32;
+            px(30.0).min((room / count as f32).floor())
+        };
+        let (mut bottom, mut gap) = (self.dock.y - px(8.0), px(9.0));
+        let mut row = fit(bottom, gap);
+        if row < px(22.0) {
+            bottom = self.strip.as_ref().map_or(self.dock.y + self.dock.h + px(16.0), |s| s.rect.y + s.rect.h) - px(8.0);
+            gap = px(5.0);
+            row = fit(bottom, gap);
+        }
+        let h = row * count as f32 + gap * starts.len() as f32 + pad * 2.0;
         let x = (anchor.x + (anchor.w - w) / 2.0).round().min(self.titlebar.w - px(8.0) - w);
-        let panel = Rect { x, y: self.dock.y - px(8.0) - h, w, h };
-        let rows = (0..count).map(|i| Rect { x: x + pad, y: panel.y + pad + row * i as f32, w: w - pad * 2.0, h: row });
-        self.menu = Some((panel, rows.collect()));
+        let panel = Rect { x, y: bottom - h, w, h };
+        let before = |i: usize| starts.iter().filter(|s| **s <= i).count() as f32;
+        let y = |i: usize| panel.y + pad + row * i as f32 + gap * before(i);
+        let rows = (0..count).map(|i| Rect { x: x + pad, y: y(i), w: w - pad * 2.0, h: row }).collect();
+        let line = px(1.0).max(1.0);
+        self.menu_lines = starts.iter().map(|i| Rect { x, y: (y(*i) - gap / 2.0).floor(), w, h: line }).collect();
+        // Lo tapado no se dibuja encima ni se puede pulsar.
+        self.items.retain(|(_, r)| !r.overlaps(&panel));
+        self.separators.retain(|r| !r.overlaps(&panel));
+        if self.counter.overlaps(&panel) {
+            self.counter = Default::default();
+        }
+        self.menu = Some((panel, rows));
     }
 
     /// Añade la tira de miniaturas abajo y sube el resto. Va antes que el panel y el menú.
@@ -317,8 +387,7 @@ impl Layout {
         // Ancho aproximado del texto, sin llegar a las flechas.
         let w = (px(chars as f32 * 7.0) + pad * 2.0 + extra).min(self.titlebar.w - px(60.0) * 2.0);
         let x = ((self.titlebar.w - w) / 2.0).round();
-        let above = if self.counter.x + self.counter.w > x { self.counter.y } else { self.dock.y };
-        let rect = Rect { x, y: self.dock.y.min(above) - px(8.0) - h, w, h };
+        let rect = Rect { x, y: self.dock.y - px(8.0) - h, w, h };
         let label = Rect { x: x + pad, w: w - pad * 2.0 - extra, ..rect };
         let side = px(4.0);
         let undo = undo.then_some(Rect { x: x + w - side - button, y: rect.y + side, w: button, h: h - side * 2.0 });
@@ -328,12 +397,10 @@ impl Layout {
     /// Añade el panel de información arriba a la derecha y baja las flechas si las taparía.
     pub fn add_panel(&mut self, count: usize, scale: f32) {
         let px = |v: f32| (v * scale).round();
-        let (w, pad, row, chart) = (px(280.0), px(14.0), px(22.0), px(72.0));
+        let (w, pad, row, chart) = (px(280.0), px(14.0), px(20.0), px(72.0));
         let (x, y) = (self.titlebar.w - px(16.0) - w, self.titlebar.h + px(8.0));
-        // El contador solo estorba si llega hasta el panel.
-        let above = if self.counter.x + self.counter.w > x { self.counter.y } else { self.dock.y };
         let toast = self.toast.as_ref().filter(|t| t.rect.x + t.rect.w > x).map_or(f32::MAX, |t| t.rect.y);
-        let free = self.dock.y.min(above) - px(8.0);
+        let free = self.dock.y - px(8.0);
         let first = y + pad + chart + px(10.0);
         let fits = |bottom: f32| ((bottom - pad - first) / row).max(0.0) as usize;
         // Como si estuviera lleno, para que las flechas no salten de una foto a otra.
@@ -343,7 +410,7 @@ impl Layout {
         let rows = (0..count).map(|i| Rect { y: first + row * i as f32, h: row, ..inner }).collect();
         let rect = Rect { x, y, w, h: first + row * count as f32 + pad - y };
         self.panel = Some(Panel { rect, histogram: inner, rows });
-        let limit = self.dock.y.min(self.counter.y) - px(8.0);
+        let limit = free;
         for (c, r) in self.items.iter_mut().filter(|(c, _)| matches!(c, Control::Prev | Control::Next)) {
             let below = r.y.max(full + px(12.0));
             if below + r.h <= limit {
@@ -367,7 +434,8 @@ impl Layout {
         if let Some((i, _)) = self.strip.as_ref().and_then(|s| s.thumbs.iter().find(|(_, r)| r.contains(p))) {
             return Some(Hit::Thumb(*i));
         }
-        self.items.iter().find(|(_, r)| r.contains(p)).map(|(c, _)| Hit::Control(*c))
+        let on = |c: &Control| !self.off.contains(c);
+        self.items.iter().find(|(c, r)| on(c) && r.contains(p)).map(|(c, _)| Hit::Control(*c))
     }
 
     fn on_panel(&self, p: Point) -> bool {
@@ -442,6 +510,8 @@ impl Arrow {
 pub struct Ui {
     pub fader: Fader,
     pub hover: Option<Hit>,
+    /// El ratón está sobre una barra, la tarjeta o un menú, aunque no señale nada.
+    over: bool,
     pub menu: Option<Menu>,
     /// La tira apareció al acercar el ratón al borde inferior.
     pub peek: bool,
@@ -455,7 +525,7 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(now: Instant) -> Ui {
-        Ui { fader: Fader::new(now), hover: None, menu: None, peek: false, scroll: (0, 0.0), arrows: [Arrow { near: false, from: 0.0, since: now }; 2], pressed: None, mouse: None }
+        Ui { fader: Fader::new(now), hover: None, over: false, menu: None, peek: false, scroll: (0, 0.0), arrows: [Arrow { near: false, from: 0.0, since: now }; 2], pressed: None, mouse: None }
     }
 
     /// Opacidad de las flechas anterior y siguiente, aparte de la de los demás controles.
@@ -481,7 +551,7 @@ impl Ui {
     }
 
     pub fn held(&self) -> bool {
-        self.hover.is_some() || self.menu.is_some()
+        self.hover.is_some() || self.over || self.menu.is_some()
     }
 
     pub fn opacity(&self, now: Instant) -> f32 {
@@ -500,9 +570,9 @@ impl Ui {
         }
         let faded = self.opacity(now) < 1.0;
         self.fader.activity(now);
-        let hover = l.hit(p);
-        let changed = hover != self.hover;
-        self.hover = hover;
+        let before = self.hover;
+        self.rehover(l);
+        let changed = before != self.hover;
         self.approach(now, Some(p), &l.items) || changed || faded
     }
 
@@ -531,12 +601,19 @@ impl Ui {
     /// Lo que hay bajo el ratón cambió sin que se moviera.
     pub fn rehover(&mut self, l: &Layout) {
         self.hover = self.mouse.and_then(|p| l.hit(p));
+        self.over = self.mouse.is_some_and(|p| l.titlebar.contains(p) || l.on_panel(p));
+    }
+
+    /// Lo señalado desapareció al pulsarlo.
+    pub fn forget(&mut self) {
+        self.hover = None;
+        self.over = false;
     }
 
     /// El ratón salió de la ventana. Devuelve `true` si hay que redibujar.
     pub fn left(&mut self, now: Instant) -> bool {
         self.mouse = None;
-        let had = self.hover.take().is_some();
+        let had = self.hover.take().is_some() | std::mem::take(&mut self.over);
         if had {
             self.fader.activity(now);
         }
@@ -571,38 +648,41 @@ fn decimal(v: f64) -> String {
     format!("{v:.1}").replace('.', ",")
 }
 
-/// Datos presentes, con su etiqueta.
-pub fn info_rows(i: &Info) -> Vec<(&'static str, String)> {
+/// Cámara, objetivo con focal, y color. Se omite lo que falta.
+pub fn info_rows(i: &Info) -> Vec<String> {
     let e = &i.exif;
-    let iso = e.iso.as_ref().map(|s| s.trim_start_matches("ISO ").to_string());
-    [
-        (text::CAMERA, e.camera.clone()),
-        (text::LENS, e.lens.clone()),
-        (text::FOCAL, e.focal.clone()),
-        (text::APERTURE, e.aperture.clone()),
-        (text::SHUTTER, e.shutter.clone()),
-        (text::SENSITIVITY, iso),
-        (text::SPACE, Some(i.space.clone())),
-    ]
-    .into_iter()
-    .filter_map(|(label, v)| Some((label, v?)))
-    .collect()
+    let lens: Vec<&str> = [&e.lens, &e.focal].into_iter().flatten().map(String::as_str).collect();
+    let lens = (!lens.is_empty()).then(|| lens.join(" · "));
+    [e.camera.clone(), lens, Some(i.space.clone())].into_iter().flatten().collect()
 }
 
-/// `nombre.ext · ancho×alto (MP) · peso · formato`
-pub fn title(name: &str, w: u32, h: u32, bytes: u64, reduced: bool) -> String {
-    let mp = w as f64 * h as f64 / 1e6;
-    let mp = if mp < 9.95 { decimal(mp) } else { format!("{mp:.0}") };
-    let mb = bytes as f64 / (1 << 20) as f64;
-    let size = if mb < 1.0 { format!("{} KB", bytes.div_ceil(1024)) } else { format!("{} MB", decimal(mb)) };
-    let mut t = format!("{name} · {w}×{h} ({mp} MP) · {size}");
-    if let Some((_, ext)) = name.rsplit_once('.') {
-        t += &format!(" · {}", ext.to_uppercase());
+/// Texto de la cabecera.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Title {
+    pub name: String,
+    /// Lleva la etiqueta RAW.
+    pub raw: bool,
+    pub rest: String,
+}
+
+impl Title {
+    pub fn new(name: String) -> Title {
+        let raw = name.rsplit_once('.').is_some_and(|(_, e)| RAW.contains(&e.to_lowercase().as_str()));
+        Title { name, raw, rest: String::new() }
     }
-    if reduced {
-        t += &format!(" · {}", text::REDUCED);
+
+    /// `ancho × alto · MP · peso · ISO · velocidad · apertura`
+    pub fn describe(mut self, (w, h): (u32, u32), bytes: u64, reduced: bool, exif: Option<&Exif>) -> Title {
+        let mp = w as f64 * h as f64 / 1e6;
+        let mp = if mp < 9.95 { decimal(mp) } else { format!("{mp:.0}") };
+        let mb = bytes as f64 / (1 << 20) as f64;
+        let size = if mb < 1.0 { format!("{} KB", bytes.div_ceil(1024)) } else { format!("{} MB", decimal(mb)) };
+        let mut parts = vec![format!("{w} × {h}"), format!("{mp} MP"), size];
+        parts.extend(reduced.then(|| text::REDUCED.to_string()));
+        parts.extend(exif.into_iter().flat_map(|e| [&e.iso, &e.shutter, &e.aperture]).flatten().cloned());
+        self.rest = parts.join(" · ");
+        self
     }
-    t
 }
 
 #[cfg(test)]
@@ -648,10 +728,16 @@ mod tests {
                 let size = (win.0 * scale, win.1 * scale);
                 let l = layout(size, scale);
                 let of = |c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
-                let window: Vec<Rect> = [Control::Minimize, Control::Maximize, Control::CloseWindow].map(of).into();
-                let dock: Vec<Rect> =
-                    [Control::ZoomOut, Control::ZoomMenu, Control::ZoomIn, Control::Rotate, Control::Favorite, Control::Info, Control::Fullscreen, Control::More].map(of).into();
-                let free = [l.titlebar, l.dock, l.counter, of(Control::Prev), of(Control::Next)];
+                let window: Vec<Rect> = [Control::Minimize, Control::Maximize, Control::CloseWindow, Control::Share].map(of).into();
+                let mut dock: Vec<Rect> =
+                    [Control::Back, Control::Forward, Control::ZoomOut, Control::ZoomMenu, Control::ZoomIn, Control::Rotate, Control::Favorite, Control::Info, Control::More].map(of).into();
+                if win.0 > 500.0 {
+                    dock.extend([Control::Fit, Control::Focus, Control::Clipping].map(of));
+                }
+                dock.push(l.counter);
+                let (left, right) = (l.dock.x, size.0 - l.dock.x - l.dock.w);
+                assert!((left - right).abs() <= 1.0, "centrada: {left} {right}");
+                let free = [l.titlebar, l.dock, of(Control::Prev), of(Control::Next)];
                 for group in [&window[..], &dock[..], &free[..]] {
                     for (i, a) in group.iter().enumerate() {
                         assert!(group[i + 1..].iter().all(|b| !a.overlaps(b)), "{win:?} {scale} {group:?}");
@@ -670,10 +756,10 @@ mod tests {
         for win in [(480.0, 360.0), (960.0, 600.0), (3840.0, 2160.0)] {
             for s in [1.0, 1.5, 2.0] {
                 let mut l = layout((win.0 * s, win.1 * s), s);
-                l.add_panel(7, s);
+                l.add_panel(3, s);
                 let p = l.panel.clone().unwrap();
                 let of = |c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
-                for r in [l.titlebar, l.dock, l.counter, of(Control::Prev), of(Control::Next)] {
+                for r in [l.titlebar, l.dock, of(Control::Prev), of(Control::Next)] {
                     assert!(!p.rect.overlaps(&r), "{win:?} {s} {r:?} {p:?}");
                 }
                 assert!(!of(Control::Next).overlaps(&of(Control::Prev)));
@@ -684,20 +770,19 @@ mod tests {
             }
         }
         let mut l = layout(WIN, 1.0);
-        l.add_panel(7, 1.0);
+        l.add_panel(3, 1.0);
         let p = l.panel.clone().unwrap();
-        assert_eq!(p.rows.len(), 7);
+        assert_eq!(p.rows.len(), 3);
         assert_eq!(Ui::new(Instant::now()).press(Instant::now(), center(p.rect), &l), Press::Used);
     }
 
     #[test]
     fn info_rows_skip_missing_values() {
-        use crate::metadata::{Exif, Histogram};
-        let zero = [0; 256];
-        let histogram = Histogram { r: zero, g: zero, b: zero, luma: zero };
-        let exif = Exif { iso: Some("ISO 100".into()), ..Default::default() };
-        let rows = info_rows(&Info { exif, space: "sRGB".into(), histogram });
-        assert_eq!(rows, [("ISO", "100".to_string()), ("Color", "sRGB".to_string())]);
+        let rows = |exif| info_rows(&Info { exif, space: "sRGB".into(), histogram: None });
+        assert_eq!(rows(Exif { iso: Some("ISO 100".into()), ..Default::default() }), ["sRGB"]);
+        let full = Exif { camera: Some("SONY ILCE-7M4".into()), lens: Some("24-70mm F2.8".into()), focal: Some("24 mm".into()), ..Default::default() };
+        assert_eq!(rows(full.clone()), ["SONY ILCE-7M4", "24-70mm F2.8 · 24 mm", "sRGB"]);
+        assert_eq!(rows(Exif { lens: None, ..full }), ["SONY ILCE-7M4", "24 mm", "sRGB"]);
     }
 
     #[test]
@@ -717,17 +802,17 @@ mod tests {
                 let size = (win.0 * s, win.1 * s);
                 let mut l = layout(size, s);
                 l.add_strip(3000, 6000, 0.0, s);
-                l.add_panel(7, s);
+                l.add_panel(3, s);
                 let strip = l.strip.clone().unwrap();
                 assert_eq!(strip.rect.y + strip.rect.h, size.1);
                 let of = |c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
                 let panel = l.panel.clone().unwrap().rect;
                 let all =
-                    [strip.rect, l.titlebar, l.dock, l.counter, panel, of(Control::Prev), of(Control::Next)];
+                    [strip.rect, l.titlebar, l.dock, panel, of(Control::Prev), of(Control::Next)];
                 for (i, a) in all.iter().enumerate() {
                     assert!(all[i + 1..].iter().all(|b| !a.overlaps(b)), "{win:?} {s} {all:?}");
                 }
-                assert!(l.dock.contains(center(of(Control::ZoomMenu))));
+                assert!(l.dock.contains(center(of(Control::ZoomMenu))) && l.dock.contains(center(l.counter)));
                 assert!(strip.thumbs.iter().any(|(i, _)| *i == 3000));
                 for (i, (_, r)) in strip.thumbs.iter().enumerate() {
                     assert!(r.x + r.w > 0.0 && r.x < size.0 && r.y >= strip.rect.y);
@@ -750,10 +835,16 @@ mod tests {
 
     #[test]
     fn title_format() {
-        assert_eq!(title("a.ARW", 7008, 4672, 52_324_000, false), "a.ARW · 7008×4672 (33 MP) · 49,9 MB · ARW");
-        assert_eq!(title("b.min.png", 800, 600, 2048, false), "b.min.png · 800×600 (0,5 MP) · 2 KB · PNG");
-        assert_eq!(title("sin", 4000, 3000, 10, false), "sin · 4000×3000 (12 MP) · 1 KB");
-        assert_eq!(title("a.dng", 1024, 683, 2048, true), "a.dng · 1024×683 (0,7 MP) · 2 KB · DNG · vista reducida");
+        let t = |name: &str, size, bytes, reduced| Title::new(name.into()).describe(size, bytes, reduced, None);
+        let arw = t("a.ARW", (7008, 4672), 52_324_000, false);
+        assert_eq!((arw.name.as_str(), arw.raw, arw.rest.as_str()), ("a.ARW", true, "7008 × 4672 · 33 MP · 49,9 MB"));
+        let png = t("b.min.png", (800, 600), 2048, false);
+        assert_eq!((png.raw, png.rest.as_str()), (false, "800 × 600 · 0,5 MP · 2 KB"));
+        assert!(!t("arw", (4000, 3000), 10, false).raw);
+        assert_eq!(t("a.dng", (1024, 683), 2048, true).rest, "1024 × 683 · 0,7 MP · 2 KB · vista reducida");
+        let exif = Exif { iso: Some("ISO 1600".into()), shutter: Some("1/125 s".into()), aperture: Some("f/2.8".into()), ..Default::default() };
+        let full = Title::new("a.cr2".into()).describe((6000, 4000), 1 << 20, false, Some(&exif));
+        assert_eq!(full.rest, "6000 × 4000 · 24 MP · 1,0 MB · ISO 1600 · 1/125 s · f/2.8");
     }
 
     #[test]
@@ -842,18 +933,22 @@ mod tests {
     }
 
     fn parts() -> Parts {
-        Parts { photo: true, prev: true, next: true, ..Default::default() }
+        Parts { photo: true, folder: true, prev: true, next: true, ..Default::default() }
     }
 
     #[test]
     fn strip_and_panel_stay_put_while_loading() {
         for s in [1.0, 1.5] {
-            let ready = Parts { strip: Some((5, 20)), panel: Some(7), ..parts() };
+            let ready = Parts { strip: Some((5, 20)), panel: Some(3), ..parts() };
             let loading = Parts { photo: false, ..ready.clone() };
             let (a, b) = (compose((960.0 * s, 700.0 * s), s, &ready), compose((960.0 * s, 700.0 * s), s, &loading));
-            assert_eq!(a.strip.unwrap().rect, b.strip.unwrap().rect);
-            assert_eq!(a.panel.unwrap().rect, b.panel.unwrap().rect);
-            assert_eq!(b.dock, Rect::default());
+            assert_eq!(a.strip.as_ref().unwrap().rect, b.strip.as_ref().unwrap().rect);
+            assert_eq!(a.panel.as_ref().unwrap().rect, b.panel.as_ref().unwrap().rect);
+            assert_eq!((a.dock, a.counter), (b.dock, b.counter));
+            assert_eq!(b.hit(at(&b, Control::Forward)), Some(Hit::Control(Control::Forward)), "se puede seguir pasando");
+            assert_eq!(b.hit(at(&b, Control::Rotate)), None, "sin foto no hay nada que girar");
+            let empty = compose((960.0 * s, 700.0 * s), s, &Parts::default());
+            assert_eq!((empty.dock, empty.counter), Default::default());
         }
     }
 
@@ -861,13 +956,12 @@ mod tests {
     fn toast_never_covers_anything() {
         for win in [(480.0, 360.0), (960.0, 600.0), (3840.0, 2160.0)] {
             for s in [1.0, 1.5, 2.0] {
-                for (photo, strip, panel) in [(true, None, None), (true, Some((3, 90)), Some(7)), (false, None, None), (false, Some((3, 90)), Some(7))] {
+                for (photo, strip, panel) in [(true, None, None), (true, Some((3, 90)), Some(3)), (false, None, None), (false, Some((3, 90)), Some(3))] {
                     for (chars, undo) in [(text::DELETED.chars().count(), true), (text::NO_BIN.chars().count(), false)] {
                         let p = Parts { photo, strip, panel, toast: Some((chars, undo)), ..parts() };
                         let l = compose((win.0 * s, win.1 * s), s, &p);
                         let t = l.toast.clone().unwrap();
-                        let mut others = vec![l.titlebar, l.counter];
-                        others.extend(photo.then_some(l.dock));
+                        let mut others = vec![l.titlebar, l.dock];
                         others.extend(l.panel.iter().map(|p| p.rect));
                         others.extend(l.strip.iter().map(|p| p.rect));
                         others.extend(l.items.iter().filter(|(c, _)| matches!(c, Control::Prev | Control::Next)).map(|i| i.1));
@@ -901,44 +995,85 @@ mod tests {
     }
 
     #[test]
-    fn more_menu_stays_inside_and_runs_its_actions() {
-        for win in [(480.0, 360.0), (1920.0, 1200.0)] {
+    fn more_menu_fits_and_never_hides_a_row() {
+        for win in [(480.0, 360.0), (960.0, 600.0), (1920.0, 1200.0)] {
             for s in [1.0, 1.5] {
-                let l = compose((win.0 * s, win.1 * s), s, &Parts { menu: Some(Menu::More), ..parts() });
-                let (r, rows) = l.menu.unwrap();
-                assert!(r.x >= 0.0 && r.x + r.w <= win.0 * s && r.y >= l.titlebar.h && r.y + r.h <= l.dock.y);
-                assert_eq!(rows.len(), 11);
+                for strip in [None, Some((3, 90))] {
+                    let l = compose((win.0 * s, win.1 * s), s, &Parts { strip, menu: Some(Menu::More), ..parts() });
+                    let (r, rows) = l.menu.clone().unwrap();
+                    assert!(r.x >= 0.0 && r.x + r.w <= win.0 * s && r.y >= l.titlebar.h && r.y + r.h <= win.1 * s);
+                    assert_eq!((rows.len(), l.menu_lines.len()), (13, 4));
+                    assert!(rows[0].h >= 20.0 * s, "se lee: {rows:?}");
+                    for (i, a) in rows.iter().enumerate() {
+                        assert!(a.y >= r.y && a.y + a.h <= r.y + r.h);
+                        assert!(rows[i + 1..].iter().chain(&l.menu_lines).all(|b| !a.overlaps(b)));
+                        assert_eq!(l.hit(center(*a)), Some(Hit::MenuItem(i)));
+                    }
+                    assert!(l.items.iter().all(|(_, i)| !i.overlaps(&r)), "nada asoma por encima");
+                    assert_eq!(l.dock.overlaps(&r), win.1 < 500.0, "solo tapa la barra si no cabe");
+                }
             }
         }
+    }
+
+    #[test]
+    fn more_menu_groups_and_commands() {
         let t = Instant::now();
+        let groups: Vec<Vec<&str>> = MORE.iter().map(|g| g.iter().map(|l| l.0).collect()).collect();
         assert_eq!(
-            labels(Menu::More),
+            groups,
             [
-                text::SLIDESHOW,
-                text::ONLY_FAVORITES,
-                text::COPY_FAVORITES,
-                text::SORT_BY_DATE,
-                text::SHOW_CLIPPING,
-                text::SHOW_FOCUS,
-                text::REVEAL,
-                text::COPY_PATH,
-                text::WALLPAPER,
-                text::DELETE,
-                text::DEFAULT_APPS
+                vec![text::SLIDESHOW, text::FULLSCREEN],
+                vec![text::MARK_FAVORITE, text::ONLY_FAVORITES, text::COPY_FAVORITES],
+                vec![text::SHOW_FOCUS, text::SHOW_CLIPPING, text::SORT_BY_DATE],
+                vec![text::REVEAL, text::COPY_PATH, text::WALLPAPER, text::DEFAULT_APPS],
+                vec![text::DELETE],
             ]
         );
+        assert_eq!((shortcut(0), shortcut(4), shortcut(12), shortcut(99)), ("F5", "", "Supr", ""));
         assert!(matches!(more_command(0, t), Some(Command::Slideshow(_))));
-        assert!(matches!(more_command(1, t), Some(Command::ToggleFavorites(_))));
-        assert!(matches!(more_command(2, t), Some(Command::CopyFavorites(_))));
-        assert!(matches!(more_command(3, t), Some(Command::ToggleOrder(_))));
-        assert!(matches!(more_command(4, t), Some(Command::ToggleClipping(_))));
+        assert!(matches!(more_command(1, t), Some(Command::Fullscreen)));
+        assert!(matches!(more_command(2, t), Some(Command::Favorite)));
+        assert!(matches!(more_command(3, t), Some(Command::ToggleFavorites(_))));
+        assert!(matches!(more_command(4, t), Some(Command::CopyFavorites(_))));
         assert!(matches!(more_command(5, t), Some(Command::ToggleFocus(_))));
-        assert!(matches!(more_command(6, t), Some(Command::Do(Action::Reveal))));
-        assert!(matches!(more_command(7, t), Some(Command::Do(Action::CopyPath))));
-        assert!(matches!(more_command(8, t), Some(Command::Do(Action::Wallpaper))));
-        assert!(matches!(more_command(9, t), Some(Command::Delete(_))));
-        assert!(matches!(more_command(10, t), Some(Command::Do(Action::DefaultApps))));
-        assert!(more_command(11, t).is_none());
+        assert!(matches!(more_command(6, t), Some(Command::ToggleClipping(_))));
+        assert!(matches!(more_command(7, t), Some(Command::ToggleOrder(_))));
+        assert!(matches!(more_command(8, t), Some(Command::Do(Action::Reveal))));
+        assert!(matches!(more_command(9, t), Some(Command::Do(Action::CopyPath))));
+        assert!(matches!(more_command(10, t), Some(Command::Do(Action::Wallpaper))));
+        assert!(matches!(more_command(11, t), Some(Command::Do(Action::DefaultApps))));
+        assert!(matches!(more_command(12, t), Some(Command::Delete(_))));
+        assert!(more_command(13, t).is_none());
+    }
+
+    #[test]
+    fn resting_on_a_bar_or_card_keeps_everything_visible() {
+        let t = Instant::now();
+        let l = compose(WIN, 1.0, &Parts { panel: Some(3), ..parts() });
+        for p in [center(l.panel.as_ref().unwrap().rect), (300.0, 10.0), (l.dock.x + 1.0, l.dock.y + 1.0)] {
+            let mut u = Ui::new(t);
+            u.moved(t, p, &l);
+            assert_eq!(u.hover, None);
+            assert!(u.visible(t + ms(60_000)), "{p:?}");
+            u.moved(t + ms(60_000), (700.0, 400.0), &l);
+            assert!(!u.visible(t + ms(64_000)));
+        }
+    }
+
+    #[test]
+    fn ends_of_the_folder_turn_off_their_arrow() {
+        let l = compose(WIN, 1.0, &Parts { prev: false, ..parts() });
+        assert_eq!(l.hit(at(&l, Control::Back)), None);
+        assert_eq!(l.hit(at(&l, Control::Forward)), Some(Hit::Control(Control::Forward)));
+        assert!(l.items.iter().all(|(c, _)| *c != Control::Prev));
+    }
+
+    #[test]
+    fn share_sits_next_to_close_in_fullscreen() {
+        let l = compose(WIN, 1.0, &Parts { fullscreen: true, ..parts() });
+        let of = |c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
+        assert_eq!(of(Control::Share).x + of(Control::Share).w, of(Control::CloseWindow).x);
     }
 
     #[test]
@@ -964,11 +1099,11 @@ mod tests {
                     let size = (win.0 * s, win.1 * s);
                     let with = |panel| compose(size, s, &Parts { strip, panel, ..parts() });
                     let of = |l: &Layout, c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
-                    let (l, plain) = (with(Some(7)), with(None));
+                    let (l, plain) = (with(Some(3)), with(None));
                     let (prev, next) = (of(&l, Control::Prev), of(&l, Control::Next));
                     assert_eq!((prev.x, next.x), (of(&plain, Control::Prev).x, of(&plain, Control::Next).x));
                     assert_eq!(prev.y, next.y, "a la misma altura");
-                    for r in [l.panel.clone().unwrap().rect, l.dock, l.counter, l.titlebar] {
+                    for r in [l.panel.clone().unwrap().rect, l.dock, l.titlebar] {
                         assert!(!next.overlaps(&r) && !prev.overlaps(&r), "{win:?} {s} {strip:?} {next:?} {r:?}");
                     }
                     if win.1 == 1200.0 {

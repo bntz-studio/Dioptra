@@ -226,3 +226,15 @@ Sustituye a la ventana única: abrir una foto ya no reemplaza la que está abier
 - Favoritas y giros son comunes: se leen de nuevo al activar una ventana. El aspecto (tira, información, orden) es de cada una hasta que se abra otra.
 - Los visores guardan de uno en uno, con un archivo `.lock`, y cada uno aplica solo lo que cambió.
 - Cada ventana usa su propia memoria.
+
+## Interfaz de la especificación «Visor Dioptra»
+
+Se aplica su distribución sobre el visor nativo. Sustituye a lo dicho antes sobre barra, menú, título y panel.
+
+- **Cabecera:** una sola barra con nombre, etiqueta RAW, tamaño, peso, ISO, velocidad y apertura; a la derecha, Compartir y los botones de la ventana. Compartir abre el panel de Windows con el archivo original.
+- **Barra inferior:** flechas y contador, zoom y Ajustar (alterna con 100 %), rotar, favorita, enfoque, luces y sombras, información y menú. En ventanas estrechas se quitan Ajustar, enfoque y luces. Mientras carga una foto sigue en su sitio y se puede seguir pasando.
+- **Menú:** cinco grupos con sus atajos; Eliminar, solo y al final. En ventanas muy bajas tapa la barra para que quepan todas las filas.
+- **Histograma:** visible la primera vez y después como se deje. Muestra cámara, objetivo con focal y color. Oculto, no se calcula.
+- **Autoocultado:** cabecera, histograma y barra se van juntos a los 3 s. Los muestran el ratón, la rueda y el teclado, salvo en una presentación. No se ocultan con un menú abierto o el ratón encima.
+- **Teclas nuevas:** `0` ajustar, `1` 100 %, `F4` enfoque y `Ctrl+Mayús+E` Explorador.
+- **No se aplica:** Tauri, comparar, recorte, revelado RAW completo, varios idiomas, ni `Espacio`, `F5` y `F` con otro uso del que ya tenían. Tampoco los botones Vista y Metadatos: repetían lo que ya hacen Ajustar e información.

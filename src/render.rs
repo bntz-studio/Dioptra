@@ -28,7 +28,7 @@ const fn gray(v: u8) -> D2D1_COLOR_F {
 }
 /// Foto a tamaño completo: más de 32 MB.
 const LARGE: usize = 32 << 20;
-const BACKGROUND: D2D1_COLOR_F = gray(0x12);
+const BACKGROUND: D2D1_COLOR_F = D2D1_COLOR_F { b: 0x16 as f32 / 255.0, g: 0x13 as f32 / 255.0, ..gray(0x12) };
 /// A partir de este zoom no se suavizan los píxeles.
 const PIXELATED: f32 = 4.0;
 

@@ -27,8 +27,8 @@ pub const INSTALL_FAILED: &str = "No se pudo completar la instalación";
 pub const REMOVE_FAILED: &str = "No se pudo completar la desinstalación";
 /// Opciones del menú `…`.
 pub const REVEAL: &str = "Abrir en el Explorador";
-pub const COPY_PATH: &str = "Copiar ruta";
-pub const WALLPAPER: &str = "Fondo de pantalla";
+pub const COPY_PATH: &str = "Copiar ruta del archivo";
+pub const WALLPAPER: &str = "Establecer como fondo de pantalla";
 pub const DELETE: &str = "Eliminar";
 pub const ONLY_FAVORITES: &str = "Solo favoritas";
 /// Sustituye a la anterior cuando ya solo se ven favoritas.
@@ -59,12 +59,12 @@ pub const HIDE_FOCUS: &str = "Quitar resaltado";
 /// Explica el color al activarlo.
 pub const FOCUS: &str = "Verde: zonas enfocadas";
 pub const DEFAULT_APPS: &str = "Aplicaciones predeterminadas";
-/// Etiquetas del panel de información.
-pub const CAMERA: &str = "Cámara";
-pub const LENS: &str = "Lente";
-pub const FOCAL: &str = "Focal";
-pub const APERTURE: &str = "Apertura";
-pub const SHUTTER: &str = "Velocidad";
-pub const SENSITIVITY: &str = "ISO";
-pub const SPACE: &str = "Color";
+pub const FULLSCREEN: &str = "Pantalla completa";
+/// Sustituye a la anterior en pantalla completa.
+pub const END_FULLSCREEN: &str = "Salir de pantalla completa";
+pub const MARK_FAVORITE: &str = "Marcar como favorita";
+/// Sustituye a la anterior si ya lo es.
+pub const UNMARK_FAVORITE: &str = "Quitar de favoritas";
+/// Etiqueta de los archivos de cámara sin procesar.
+pub const RAW: &str = "RAW";
 pub const CLOUD: &str = "Descargando de la nube…";

@@ -7,15 +7,23 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Data {
     favorites: BTreeSet<String>,
     /// Cuartos de vuelta en sentido horario: 1 a 3.
     rotations: BTreeMap<String, u8>,
+    /// Con otro nombre que antes: entonces empezaba oculta y ahora, visible.
+    #[serde(rename = "histogram")]
     info: bool,
     strip: bool,
     by_date: bool,
+}
+
+impl Default for Data {
+    fn default() -> Data {
+        Data { favorites: BTreeSet::new(), rotations: BTreeMap::new(), info: true, strip: false, by_date: false }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -246,14 +254,14 @@ mod tests {
         let t = Temp::new("round");
         let file = t.0.join("nueva").join("dioptra.json");
         let mut s = Store::load(file.clone());
-        assert!(!s.favorite(A.as_ref()) && s.rotation(A.as_ref()) == 0 && !s.info_visible());
+        assert!(!s.favorite(A.as_ref()) && s.rotation(A.as_ref()) == 0 && s.info_visible());
         assert!(s.toggle_favorite(A.as_ref()));
         assert_eq!(s.rotate(A.as_ref()), 1);
-        s.set_info_visible(true);
+        s.set_info_visible(false);
         s.set_strip_visible(true);
         s.save().unwrap();
         let s = Store::load(file);
-        assert!(s.favorite(A.as_ref()) && s.info_visible() && s.strip_visible());
+        assert!(s.favorite(A.as_ref()) && !s.info_visible() && s.strip_visible());
         assert_eq!(s.rotation(A.as_ref()), 1);
         assert!(!s.favorite("C:/Fotos/otra.jpg".as_ref()));
     }
@@ -280,11 +288,11 @@ mod tests {
         let t = Temp::new("corrupt");
         fs::write(t.file(), "{roto").unwrap();
         let mut s = Store::load(t.file());
-        assert!(!s.info_visible());
+        assert!(s.info_visible());
         assert_eq!(fs::read_to_string(t.0.join("dioptra.json.bak")).unwrap(), "{roto");
-        s.set_info_visible(true);
+        s.set_info_visible(false);
         s.save().unwrap();
-        assert!(Store::load(t.file()).info_visible());
+        assert!(!Store::load(t.file()).info_visible());
     }
 
     #[test]
@@ -327,10 +335,10 @@ mod tests {
         let mut s = Store::load(t.file());
         s.toggle_favorite(A.as_ref());
         let old = s.clone();
-        s.set_info_visible(true);
+        s.set_info_visible(false);
         s.save().unwrap();
         old.save().unwrap();
-        assert!(Store::load(t.file()).info_visible());
+        assert!(!Store::load(t.file()).info_visible());
     }
 
     #[test]
@@ -371,13 +379,13 @@ mod tests {
         second.save().unwrap();
         first.toggle_favorite("C:/c.jpg".as_ref());
         first.save().unwrap();
-        first.set_info_visible(true);
+        first.set_info_visible(false);
         first.save().unwrap();
         let s = Store::load(t.file());
         let star = |p: &str| s.favorite(p.as_ref());
         assert!(star("C:/a.jpg") && star("C:/b.jpg") && star("C:/c.jpg"));
         assert!(!star("C:/quitar.jpg"), "la quitó el segundo");
-        assert_eq!((s.rotation("C:/b.jpg".as_ref()), s.strip_visible(), s.info_visible()), (1, true, true));
+        assert_eq!((s.rotation("C:/b.jpg".as_ref()), s.strip_visible(), s.info_visible()), (1, true, false));
     }
 
     #[test]
@@ -455,5 +463,14 @@ mod tests {
         let s = Store::load(t.file());
         let kept = (0..60).filter(|n| s.favorite(format!("C:/{}-{}.jpg", n / 10, n % 10).as_ref())).count();
         assert_eq!((failed, kept), (0, 60));
+    }
+
+    #[test]
+    fn histogram_starts_visible_even_after_older_versions() {
+        let t = Temp::new("visible");
+        fs::write(t.file(), r#"{"favorites":["c:/a.jpg"],"info":false,"strip":true}"#).unwrap();
+        let s = Store::load(t.file());
+        assert!(s.info_visible() && s.strip_visible() && s.favorite("C:/a.jpg".as_ref()));
+        assert!(Store::default().info_visible());
     }
 }

@@ -34,7 +34,8 @@ pub struct Histogram {
 pub struct Info {
     pub exif: Exif,
     pub space: String,
-    pub histogram: Histogram,
+    /// `None` si no se pidió: contar todos los puntos cuesta más que leer el resto.
+    pub histogram: Option<Histogram>,
 }
 
 fn trimmed(v: f64) -> String {
@@ -178,13 +179,13 @@ fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-pub fn inspect(path: &Path, pic: &Picture) -> Info {
+pub fn inspect(path: &Path, pic: &Picture, full: bool) -> Info {
     let space = match &pic.color {
         ColorSource::Srgb => "sRGB".into(),
         ColorSource::AdobeRgb => "Adobe RGB".into(),
         ColorSource::Icc(p) => profile_name(p).unwrap_or_else(|| "ICC".into()),
     };
-    Info { exif: read_exif(path), space, histogram: histogram(pic) }
+    Info { exif: read_exif(path), space, histogram: full.then(|| histogram(pic)) }
 }
 
 #[cfg(test)]

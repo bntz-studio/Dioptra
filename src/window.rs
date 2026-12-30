@@ -37,7 +37,7 @@ use crate::shell::{self, Action, CopyError, RecycleError, Reply};
 use crate::store::{self, Store};
 use crate::text;
 use crate::thumbs::{Thumbs, thumbnail};
-use crate::ui::{self, Control, Hit, Layout, Menu, Parts, Press, Ui, ZOOM_LEVELS};
+use crate::ui::{self, Control, Hit, Layout, Menu, Parts, Press, Title, Ui, ZOOM_LEVELS};
 use crate::worker::{Done, Pool};
 
 const WM_EVENTS: u32 = WM_APP + 1;
@@ -57,7 +57,7 @@ const WATCH_MS: u32 = 2000;
 const CLOUD_WAIT_MS: u32 = 500;
 const BENCH_STEPS: usize = 10;
 /// Datos del panel mientras no se sabe cuántos tiene la foto.
-const ALL_ROWS: usize = 7;
+const ALL_ROWS: usize = ui::MAX_ROWS;
 /// Al cerrar, lo que puede tardar en terminar una copia recién pedida.
 const FINISH_TIME: Duration = Duration::from_secs(10);
 const MIN_SIZE: (i32, i32) = (480, 360);
@@ -84,11 +84,13 @@ enum Event {
 struct InfoJob {
     path: PathBuf,
     pic: Arc<Picture>,
+    /// Incluir el histograma.
+    full: bool,
 }
 
 impl PartialEq for InfoJob {
     fn eq(&self, o: &InfoJob) -> bool {
-        self.path == o.path && Arc::ptr_eq(&self.pic, &o.pic)
+        self.path == o.path && self.full == o.full && Arc::ptr_eq(&self.pic, &o.pic)
     }
 }
 
@@ -181,6 +183,7 @@ impl Viewer {
         let panel = self.app.panel && !self.app.playing() && matches!(self.app.canvas, Canvas::Photo(_) | Canvas::Loading);
         let parts = Parts {
             photo: matches!(self.app.canvas, Canvas::Photo(_)),
+            folder: folder.is_some_and(|f| !f.entries.is_empty()),
             prev: folder.is_some_and(|f| f.index > 0),
             next: folder.is_some() && !self.app.at_end(),
             fullscreen: self.app.fullscreen,
@@ -197,14 +200,13 @@ impl Viewer {
         let app = &self.app;
         let entry = app.folder.as_ref().and_then(Folder::current);
         let name = app.current_path().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-        let name = name.unwrap_or_default();
-        let length = name.chars().count();
+        let title = Title::new(name.unwrap_or_default());
         let title = match (app.photo_size(), entry) {
             (Some((w, h)), Some(e)) => {
                 let reduced = matches!(&app.canvas, Canvas::Photo(p) if p.reduced);
-                ui::title(&name, w, h, e.size, reduced)
-            },
-            _ => name,
+                title.describe((w, h), e.size, reduced, app.info().map(|i| &i.exif))
+            }
+            _ => title,
         };
         let zoom = app.zoom_target();
         let level = if app.view.fit { Some(0) } else { ZOOM_LEVELS.iter().position(|l| l.1 == Some(zoom)) };
@@ -225,7 +227,8 @@ impl Viewer {
             arrows: self.ui.arrows(Instant::now()),
             scale,
             hover: self.ui.hover,
-            title: (title, length),
+            title,
+            fit: app.view.fit,
             counter: app
                 .folder
                 .as_ref()
@@ -247,7 +250,7 @@ impl Viewer {
             playing: app.playing(),
             favorite: app.current_path().is_some_and(|p| app.store.favorite(p)),
             rows: app.info().map(ui::info_rows).unwrap_or_default(),
-            histogram: app.info().map(|i| i.histogram.clone()),
+            histogram: app.info().and_then(|i| i.histogram.clone()),
         }
     }
 }
@@ -296,7 +299,7 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
                 // SAFETY: temporizador de una ventana propia.
                 unsafe { SetTimer(Some(hwnd), TIMER_CLOUD, CLOUD_WAIT_MS, None) };
             }
-            Effect::Inspect(path, pic) => drop(with(hwnd, |v| v.info.set_wanted(vec![InfoJob { path, pic }]))),
+            Effect::Inspect(path, pic, full) => drop(with(hwnd, |v| v.info.set_wanted(vec![InfoJob { path, pic, full }]))),
             Effect::Save => drop(with(hwnd, |v| v.saver.set_wanted(vec![v.app.store.clone()]))),
             Effect::Do(action, path, turns) => {
                 with(hwnd, |v| v.actions.push((action, path, turns)));
@@ -422,11 +425,31 @@ fn arm_ui_timer(hwnd: HWND) {
     }
 }
 
+/// Muestra los controles, como al mover el ratón. No interrumpe una presentación.
+fn wake(hwnd: HWND) {
+    let hidden = with(hwnd, |v| {
+        let now = Instant::now();
+        let hidden = v.ui.opacity(now) < 1.0;
+        if !v.app.playing() {
+            v.ui.fader.activity(now);
+        }
+        hidden && !v.app.playing()
+    });
+    arm_ui_timer(hwnd);
+    if hidden == Some(true) {
+        invalidate(hwnd);
+    }
+}
+
 fn ui_timer(hwnd: HWND) {
     // SAFETY: temporizador de una ventana propia.
     let _ = unsafe { KillTimer(Some(hwnd), TIMER_UI) };
+    let (win, s) = (client_size(hwnd), scale(hwnd));
     let state = with(hwnd, |v| {
         v.ui_timer = false;
+        // Lo que había bajo el ratón pudo cerrarse con el teclado.
+        let l = v.layout(win, s);
+        v.ui.rehover(&l);
         (v.ui.held(), v.ui.opacity(Instant::now()))
     });
     match state {
@@ -520,7 +543,7 @@ fn release(hwnd: HWND, p: Point) {
         None => return,
         Some(Hit::MenuItem(i)) => {
             let menu = with(hwnd, |v| {
-                v.ui.hover = None;
+                v.ui.forget();
                 v.ui.menu.take()
             });
             invalidate(hwnd);
@@ -533,7 +556,7 @@ fn release(hwnd: HWND, p: Point) {
             }
         }
         Some(Hit::Undo) => {
-            with(hwnd, |v| v.ui.hover = None);
+            with(hwnd, |v| v.ui.forget());
             Command::Undo
         }
         Some(Hit::Thumb(i)) => Command::GoTo(i),
@@ -557,11 +580,17 @@ fn release(hwnd: HWND, p: Point) {
                 return;
             }
             Control::CloseWindow => Command::Close,
-            Control::Prev => Command::Prev,
-            Control::Next => Command::Next,
+            Control::Share => Command::Do(Action::Share),
+            Control::Prev | Control::Back => Command::Prev,
+            Control::Next | Control::Forward => Command::Next,
             Control::ZoomOut => Command::ZoomOut,
             Control::ZoomIn => Command::ZoomIn,
-            Control::Fullscreen => Command::Fullscreen,
+            Control::Fit => match with(hwnd, |v| v.app.view.fit) {
+                Some(true) => Command::ZoomTo(1.0),
+                _ => Command::Fit,
+            },
+            Control::Focus => Command::ToggleFocus(Instant::now()),
+            Control::Clipping => Command::ToggleClipping(Instant::now()),
             Control::Rotate => Command::Rotate,
             Control::Favorite => Command::Favorite,
             Control::Info => Command::ToggleInfo,
@@ -579,7 +608,7 @@ fn paint(hwnd: HWND) {
     with(hwnd, |v| {
         let opacity = v.ui.opacity(now);
         let first = !v.started && matches!(v.app.canvas, Canvas::Loading | Canvas::Photo(_));
-        let overlay = ((opacity > 0.0 || v.app.panel || v.has_strip() || v.app.notice().is_some()) && !first).then(|| v.overlay(win, s, maximized, opacity));
+        let overlay = ((opacity > 0.0 || v.has_strip() || v.app.notice().is_some()) && !first).then(|| v.overlay(win, s, maximized, opacity));
         animating |= opacity > 0.0 && opacity < 1.0;
         animating |= opacity > 0.0 && v.ui.arrows_changing(now);
         if matches!(v.app.canvas, Canvas::Photo(_) | Canvas::Message(_)) && !v.started {
@@ -748,6 +777,11 @@ fn drain(hwnd: HWND) {
             Event::Recycled(p, r) => send(hwnd, Command::Recycled(p, r, Instant::now())),
             Event::Reply(Reply::Done) => {}
             Event::Reply(Reply::Notice(n)) => send(hwnd, Command::Notify(n, Instant::now())),
+            Event::Reply(Reply::Share(file)) => {
+                if shell::share(hwnd, file).is_err() {
+                    send(hwnd, Command::Notify(text::NOT_DONE, Instant::now()));
+                }
+            }
             Event::Reply(Reply::Copy(clip, done)) => {
                 let n = if clip.publish(Some(hwnd)).is_ok() { done } else { text::NOT_COPIED };
                 send(hwnd, Command::Notify(n, Instant::now()));
@@ -930,6 +964,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
+                wake(hwnd);
                 let turns = (wp.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
                 // Sobre la tira, la rueda la recorre. Pellizcar llega como Ctrl+rueda y sigue siendo zoom.
                 if wp.0 as u32 & WHEEL_CTRL == 0 && scroll_strip(hwnd, -turns, Some(to_client(hwnd, lp))) {
@@ -1049,6 +1084,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 let key = VIRTUAL_KEY(wp.0 as u16);
+                if !matches!(key, VK_CONTROL | VK_SHIFT) {
+                    wake(hwnd);
+                }
                 if let Some(c) = navigation(key, shift) {
                     send(hwnd, c);
                     return LRESULT(0);
@@ -1065,10 +1103,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     VK_F | VK_F11 if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Fullscreen),
                     VK_R if !ctrl => send(hwnd, Command::Rotate),
                     VK_S if !ctrl && lp.0 & KEY_REPEAT == 0 => {
-                        // Los controles muestran la estrella como respuesta.
+                        // También en una presentación: la estrella es la respuesta.
                         with(hwnd, |v| v.ui.fader.activity(Instant::now()));
-                        send(hwnd, if shift { Command::ToggleFavorites(Instant::now()) } else { Command::Favorite });
                         arm_ui_timer(hwnd);
+                        send(hwnd, if shift { Command::ToggleFavorites(Instant::now()) } else { Command::Favorite });
                     }
                     VK_DELETE if lp.0 & KEY_REPEAT == 0 => {
                         with(hwnd, |v| v.ui.menu = None);
@@ -1078,6 +1116,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     VK_C if ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Do(Action::CopyImage)),
                     VK_T if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleStrip),
                     VK_L if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleClipping(Instant::now())),
+                    VK_E if ctrl && shift && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Do(Action::Reveal)),
+                    VK_0 | VK_NUMPAD0 if !ctrl => send(hwnd, Command::Fit),
+                    VK_1 | VK_NUMPAD1 if !ctrl => send(hwnd, Command::ZoomTo(1.0)),
+                    VK_F4 if lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleFocus(Instant::now())),
                     VK_E if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleFocus(Instant::now())),
                     VK_I if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleInfo),
                     VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
@@ -1147,7 +1189,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         let info = Pool::start(
             1,
             true,
-            |j: &InfoJob| metadata::inspect(&j.path, &j.pic),
+            |j: &InfoJob| metadata::inspect(&j.path, &j.pic, j.full),
             move |j, r| r.into_iter().for_each(|i| to.send(Event::Info(j.path.clone(), Box::new(i)))),
         );
         let to = mail.clone();
@@ -1205,7 +1247,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: CreateSolidBrush(COLORREF(0x121212)),
+            hbrBackground: CreateSolidBrush(COLORREF(0x161312)),
             hIcon: icon(GetSystemMetrics(SM_CXICON)),
             hIconSm: icon(GetSystemMetrics(SM_CXSMICON)),
             lpszClassName: PCWSTR(name.as_ptr()),

@@ -1,6 +1,8 @@
 //! Acciones de Windows sobre una foto. Ninguna escribe en ella.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,11 +10,15 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
+use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
+use windows::Foundation::TypedEventHandler;
+use windows::Storage::{IStorageItem, StorageFile};
 use windows::Win32::System::DataExchange::*;
+use windows_collections::{IIterable, IIterable_Impl, IIterator, IIterator_Impl};
 use windows::Win32::System::Memory::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement, w};
+use windows::core::{AgileReference, HRESULT, Interface, HSTRING, PCWSTR, Ref, Result, implement, w};
 
 use crate::decode::{ColorSource, Detail, Picture, decode, orient, with_factory};
 use crate::folder::same_path;
@@ -28,6 +34,8 @@ const LCS_SRGB: u32 = 0x7352_4742;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Ofrece el archivo a otras aplicaciones con el panel de Windows.
+    Share,
     CopyImage,
     CopyPath,
     Reveal,
@@ -48,6 +56,8 @@ pub enum Reply {
     Notice(&'static str),
     /// Datos para el portapapeles y aviso si se entregan.
     Copy(Clip, &'static str),
+    /// Archivo listo para el panel de compartir, que solo puede abrir la ventana.
+    Share(AgileReference<StorageFile>),
 }
 
 /// Bloques de memoria listos para el portapapeles, con su formato.
@@ -462,6 +472,10 @@ pub fn perform(action: Action, path: &Path, turns: u8) -> Reply {
     let result = match action {
         Action::CopyImage => full().and_then(|p| image_clip(p, turns, path)).map(|c| Reply::Copy(c, text::COPIED)),
         Action::CopyPath => path_clip(path).map(|c| Reply::Copy(c, text::PATH_COPIED)),
+        Action::Share => StorageFile::GetFileFromPathAsync(&HSTRING::from(path))
+            .and_then(|f| f.join())
+            .and_then(|f| AgileReference::new(&f))
+            .map(Reply::Share),
         Action::Reveal => reveal(path).map(|()| Reply::Done),
         Action::DefaultApps => open_default_apps().map(|()| Reply::Done),
         Action::Wallpaper => full().and_then(|p| {
@@ -473,9 +487,93 @@ pub fn perform(action: Action, path: &Path, turns: u8) -> Reply {
     result.unwrap_or(Reply::Notice(if failed { text::NOT_COPIED } else { text::NOT_DONE }))
 }
 
+/// Lista de un solo archivo, como la pide Windows.
+#[implement(IIterable<IStorageItem>)]
+struct Single(AgileReference<IStorageItem>);
+
+/// Recorrido de esa lista: el archivo y si ya se pasó.
+#[implement(IIterator<IStorageItem>)]
+struct SingleIter(AgileReference<IStorageItem>, AtomicBool);
+
+impl IIterable_Impl<IStorageItem> for Single_Impl {
+    fn First(&self) -> Result<IIterator<IStorageItem>> {
+        Ok(SingleIter(self.0.clone(), AtomicBool::new(false)).into())
+    }
+}
+
+impl IIterator_Impl<IStorageItem> for SingleIter_Impl {
+    fn Current(&self) -> Result<IStorageItem> {
+        if self.1.load(Ordering::Relaxed) { Err(E_BOUNDS.into()) } else { self.0.resolve() }
+    }
+    fn HasCurrent(&self) -> Result<bool> {
+        Ok(!self.1.load(Ordering::Relaxed))
+    }
+    fn MoveNext(&self) -> Result<bool> {
+        self.1.store(true, Ordering::Relaxed);
+        Ok(false)
+    }
+    fn GetMany(&self, items: &mut [Option<IStorageItem>]) -> Result<u32> {
+        let Some(first) = items.first_mut() else { return Ok(0) };
+        if self.1.swap(true, Ordering::Relaxed) {
+            return Ok(0);
+        }
+        *first = Some(self.0.resolve()?);
+        Ok(1)
+    }
+}
+
+/// Abre el panel de compartir de Windows. El usuario elige allí con quién; aquí no se envía nada.
+pub fn share(hwnd: HWND, file: AgileReference<StorageFile>) -> Result<()> {
+    thread_local! {
+        /// El aviso de la vez anterior, para no entregar también aquella foto.
+        static LAST: Cell<Option<i64>> = const { Cell::new(None) };
+    }
+    let interop = windows::core::factory::<DataTransferManager, IDataTransferManagerInterop>()?;
+    // SAFETY: ventana propia, desde su hilo.
+    let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd)? };
+    if let Some(token) = LAST.take() {
+        manager.RemoveDataRequested(token)?;
+    }
+    let give = TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(move |_, args| {
+        let file = file.resolve()?;
+        let data = args.ok()?.Request()?.Data()?;
+        data.Properties()?.SetTitle(&file.Name()?)?;
+        let items: IIterable<IStorageItem> = Single(AgileReference::new(&file.cast()?)?).into();
+        data.SetStorageItemsReadOnly(&items)
+    });
+    LAST.set(Some(manager.DataRequested(&give)?));
+    // SAFETY: igual que arriba.
+    unsafe { interop.ShowShareUIForWindow(hwnd) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_hands_over_exactly_one_file() {
+        let path = std::env::temp_dir().join(format!("dioptra-share-{}-ñ.jpg", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let reply = perform(Action::Share, &path, 0);
+        let Reply::Share(file) = reply else { panic!("no se pudo preparar") };
+        let item: IStorageItem = file.resolve().unwrap().cast().unwrap();
+        let list: IIterable<IStorageItem> = Single(AgileReference::new(&item).unwrap()).into();
+        let names: Vec<_> = (0..2)
+            .map(|_| {
+                let i = list.First().unwrap();
+                let name = i.Current().unwrap().Name().unwrap().to_string_lossy();
+                assert!(i.HasCurrent().unwrap() && !i.MoveNext().unwrap() && !i.HasCurrent().unwrap() && i.Current().is_err());
+                name
+            })
+            .collect();
+        let mut many = [None, None];
+        let i = list.First().unwrap();
+        assert_eq!((i.GetMany(&mut many).unwrap(), i.GetMany(&mut many).unwrap()), (1, 0));
+        std::fs::remove_file(&path).unwrap();
+        assert!(names.iter().all(|n| *n == *path.file_name().unwrap().to_string_lossy()));
+        assert!(matches!(perform(Action::Share, &path, 0), Reply::Notice(text::NOT_DONE)), "ya no existe");
+    }
+
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt;
 

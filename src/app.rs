@@ -108,7 +108,8 @@ pub enum Effect {
     /// Cambiaron los ajustes: hay que guardarlos.
     Save,
     /// Hay que leer los datos de esta foto. Responde con `on_info`.
-    Inspect(PathBuf, Arc<Picture>),
+    /// Con el histograma, si va a verse.
+    Inspect(PathBuf, Arc<Picture>, bool),
     /// Hay que llamar a `tick` en cada fotograma.
     Animate,
     SetFullscreen(bool),
@@ -164,7 +165,7 @@ pub struct App {
     /// Últimos datos recibidos, que pueden ser de una foto anterior.
     info: Option<(PathBuf, Info)>,
     /// Foto cuyos datos ya se pidieron.
-    asked: Option<PathBuf>,
+    asked: Option<(PathBuf, bool)>,
     win: Point,
     zooming: Option<Zooming>,
     /// Zoom y parte de la foto que se llevan a la siguiente.
@@ -872,18 +873,18 @@ impl App {
         vec![Effect::SetWanted(keys)]
     }
 
-    /// Pide los datos de la foto visible si el panel los necesita.
+    /// Pide los datos de la foto visible: siempre los de la cabecera, y el histograma si se ve.
     fn inspect(&mut self) -> Option<Effect> {
-        let (Canvas::Photo(p), Some(k), true) = (&self.canvas, &self.shown, self.panel) else { return None };
-        if self.asked.as_ref() == Some(&k.path) {
+        let (Canvas::Photo(p), Some(k)) = (&self.canvas, &self.shown) else { return None };
+        if self.asked.as_ref().is_some_and(|(p, full)| *p == k.path && (*full || !self.panel)) {
             return None;
         }
-        self.asked = Some(k.path.clone());
-        Some(Effect::Inspect(k.path.clone(), p.clone()))
+        self.asked = Some((k.path.clone(), self.panel));
+        Some(Effect::Inspect(k.path.clone(), p.clone(), self.panel))
     }
 
     pub fn on_info(&mut self, path: PathBuf, info: Info) -> Vec<Effect> {
-        if self.asked.as_ref() != Some(&path) {
+        if self.asked.as_ref().map(|a| &a.0) != Some(&path) {
             return Vec::new();
         }
         self.info = Some((path, info));
@@ -1361,24 +1362,28 @@ mod tests {
     }
 
     fn info() -> Info {
-        crate::metadata::inspect(std::path::Path::new(""), &pic(1))
+        crate::metadata::inspect(std::path::Path::new(""), &pic(1), true)
     }
     fn inspected(e: &[Effect]) -> Option<PathBuf> {
-        e.iter().find_map(|x| if let Effect::Inspect(p, _) = x { Some(p.clone()) } else { None })
+        e.iter().find_map(|x| if let Effect::Inspect(p, ..) = x { Some(p.clone()) } else { None })
+    }
+    /// Si lo pedido incluye el histograma.
+    fn counted(e: &[Effect]) -> Option<bool> {
+        e.iter().find_map(|x| if let Effect::Inspect(_, _, full) = x { Some(*full) } else { None })
     }
 
     #[test]
-    fn info_is_read_only_with_the_panel_open() {
+    fn histogram_is_counted_only_while_visible() {
         let mut a = app(5, &[]);
-        assert_eq!(inspected(&a.on_done(done(5))), None);
-        assert_eq!(inspected(&a.run(Command::ToggleInfo)), Some(path(5)));
         a.run(Command::Next);
         let e = a.on_done(done(6));
-        assert_eq!(inspected(&e), Some(path(6)));
+        assert_eq!((inspected(&e), counted(&e)), (Some(path(6)), Some(false)), "la cabecera siempre los necesita");
         assert_eq!(e[0], Effect::Redraw, "la foto se muestra antes de leer sus datos");
-        a.run(Command::ToggleInfo);
+        assert_eq!(counted(&a.run(Command::ToggleInfo)), Some(true));
         a.run(Command::Next);
-        assert_eq!(inspected(&a.on_done(done(7))), None);
+        assert_eq!(counted(&a.on_done(done(7))), Some(true));
+        assert_eq!(counted(&a.run(Command::ToggleInfo)), None, "ya se tenían");
+        assert_eq!(counted(&a.run(Command::ToggleInfo)), None);
     }
 
     #[test]
