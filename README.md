@@ -6,7 +6,7 @@
 
 <p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
 
-<p align="center"><a href="instalador/Dioptra-Instalador.exe"><b>Download the installer</b></a> · <a href="#shortcuts">Shortcuts</a> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><a href="https://github.com/bntz-studio/Dioptra/releases/latest/download/Dioptra-Instalador.exe"><b>Download the installer</b></a> · <a href="#shortcuts">Shortcuts</a> · <a href="CHANGELOG.md">Changelog</a></p>
 
 ![Dioptra showing a photo, the histogram and the filmstrip](docs/capturas/principal.png)
 
@@ -22,11 +22,11 @@ Dioptra opens photos and camera RAW files almost instantly and leaves the screen
 
 ## Install
 
-1. Download [`Dioptra-Instalador.exe`](instalador/Dioptra-Instalador.exe) with the **Download raw file** button.
+1. Download [`Dioptra-Instalador.exe`](https://github.com/bntz-studio/Dioptra/releases/latest/download/Dioptra-Instalador.exe).
 2. Open it. It installs for your user only, without administrator rights.
 3. In the Windows settings page that opens, choose Dioptra as your default app if you like.
 
-The installer isn't signed, so Windows may show a SmartScreen warning. To check that you have the original file, compare its hash with [the published one](instalador/Dioptra-Instalador.exe.sha256):
+The installer isn't signed, so Windows may show a SmartScreen warning. To check that you have the original file, compare its hash with [the published one](https://github.com/bntz-studio/Dioptra/releases/latest/download/Dioptra-Instalador.exe.sha256):
 
 ```powershell
 Get-FileHash .\Dioptra-Instalador.exe
