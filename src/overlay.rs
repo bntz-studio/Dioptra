@@ -39,6 +39,8 @@ pub struct Overlay {
     pub filtered: bool,
     /// Se marcan luces y sombras.
     pub clipping: bool,
+    /// Se resalta lo enfocado.
+    pub focus: bool,
     /// Se ordena por fecha.
     pub by_date: bool,
     /// Hay una presentación en marcha.
@@ -573,6 +575,7 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
                     text::SLIDESHOW if o.playing => text::END_SLIDESHOW,
                     text::SORT_BY_DATE if o.by_date => text::SORT_BY_NAME,
                     text::SHOW_CLIPPING if o.clipping => text::HIDE_CLIPPING,
+                    text::SHOW_FOCUS if o.focus => text::HIDE_FOCUS,
                     _ => label,
                 };
                 let hot = o.hover == Some(Hit::MenuItem(i));

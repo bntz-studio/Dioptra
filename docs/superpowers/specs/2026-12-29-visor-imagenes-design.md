@@ -208,3 +208,10 @@ Anterior y siguiente están siempre en los bordes y a la misma altura. Con el pa
 - Cada foto se ve 5 segundos, contados desde que aparece. Pasar a mano reinicia la cuenta. Al llegar al final vuelve a empezar.
 - Se saltan las fotos que solo están en la nube: no se descarga nada sin pedirlo.
 - La tira y el panel se ocultan mientras dura, sin cambiar los ajustes guardados. La pantalla no se apaga.
+
+## Zonas enfocadas
+
+- `E` o el menú `…` pintan de verde los bordes muy definidos. Es independiente del aviso de luces y sombras, y pueden verse a la vez. Se mantiene al cambiar de foto y no se recuerda al cerrar.
+- La foto se analiza siempre reducida a 1920×1200 como máximo, aunque se vea ampliada: a tamaño completo el grano parecería enfocado. Por eso no distingue un desenfoque muy leve.
+- Las zonas lisas o de poco contraste no se marcan aunque estén enfocadas.
+- Lo calcula la gráfica una vez por foto, solo mientras está activado.

@@ -32,6 +32,13 @@ const BACKGROUND: D2D1_COLOR_F = gray(0x12);
 /// A partir de este zoom no se suavizan los píxeles.
 const PIXELATED: f32 = 4.0;
 
+/// Lo que se marca sobre la foto.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Marks {
+    pub clipping: bool,
+    pub focus: bool,
+}
+
 pub struct Renderer {
     hwnd: HWND,
     dxgi: IDXGIDevice3,
@@ -42,8 +49,8 @@ pub struct Renderer {
     size: (u32, u32),
     /// Foto ya copiada a la gráfica. Solo se guarda la visible.
     photo: Option<(Arc<Picture>, ID2D1Bitmap1)>,
-    /// Marcas de luces y sombras de esa foto, si están activadas.
-    marks: Option<Vec<ID2D1Image>>,
+    /// Marcas activadas y su dibujo para esa foto.
+    marks: (Marks, Vec<ID2D1Image>),
     thumbs: Uploaded,
     /// Colores de la pantalla en la que está la ventana.
     screen: Screen,
@@ -82,6 +89,38 @@ pub fn offscreen() -> Result<ID2D1DeviceContext> {
         let dxgi: IDXGIDevice = create_device(D3D_DRIVER_TYPE_WARP)?.cast()?;
         let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         d2d.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+    }
+}
+
+/// Dibuja sobre negro solo las marcas de una foto de `width` columnas. Da el resultado en BGRA.
+#[cfg(test)]
+pub fn composited(
+    pixels: &[[u8; 4]],
+    width: usize,
+    marks: impl Fn(&ID2D1DeviceContext, &ID2D1Bitmap1) -> Result<Vec<ID2D1Image>>,
+) -> Vec<[u8; 4]> {
+    let ctx = offscreen().unwrap();
+    let size = D2D_SIZE_U { width: width as u32, height: (pixels.len() / width) as u32 };
+    let alpha = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    // SAFETY: todos los búferes viven durante las llamadas.
+    unsafe {
+        let from = bitmap_props(D2D1_BITMAP_OPTIONS_NONE, alpha);
+        let photo = ctx.CreateBitmap(size, Some(pixels.as_ptr().cast()), size.width * 4, &from).unwrap();
+        let target = ctx.CreateBitmap(size, None, 0, &bitmap_props(D2D1_BITMAP_OPTIONS_TARGET, alpha)).unwrap();
+        let marks = marks(&ctx, &photo).unwrap();
+        ctx.SetTarget(&target);
+        ctx.BeginDraw();
+        ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
+        for m in marks {
+            ctx.DrawImage(&m, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        }
+        ctx.EndDraw(None, None).unwrap();
+        let options = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+        let read = ctx.CreateBitmap(size, None, 0, &bitmap_props(options, alpha)).unwrap();
+        read.CopyFromBitmap(None, &target, None).unwrap();
+        let map = read.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+        let rows = (0..size.height).map(|y| map.bits.add((y * map.pitch) as usize));
+        rows.flat_map(|r| std::slice::from_raw_parts(r, width * 4).as_chunks::<4>().0.to_vec()).collect()
     }
 }
 
@@ -138,7 +177,7 @@ impl Renderer {
             let d2d = d2d.CreateDevice(&dxgi)?;
             let context = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
-            Ok(Renderer { hwnd, dxgi, gpu, d2d, context, swap, size: (0, 0), photo: None, marks: None, thumbs: Vec::new(), screen: None, fonts: None })
+            Ok(Renderer { hwnd, dxgi, gpu, d2d, context, swap, size: (0, 0), photo: None, marks: Default::default(), thumbs: Vec::new(), screen: None, fonts: None })
         }
     }
 
@@ -183,16 +222,19 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&mut self, canvas: &Canvas, view: &View, turns: u8, clipping: bool, overlay: Option<&Overlay>) -> Result<()> {
+    pub fn draw(&mut self, canvas: &Canvas, view: &View, turns: u8, marks: Marks, overlay: Option<&Overlay>) -> Result<()> {
         if !self.prepare()? {
             return Ok(());
         }
         let mut spare = false;
-        if clipping && self.marks.is_none() {
-            // Hacen falta los píxeles sin convertir, que no se guardan.
-            self.photo = None;
-        } else if !clipping && self.marks.take().is_some() {
-            spare = self.photo.as_ref().is_some_and(|(p, _)| p.bgra.len() > LARGE);
+        if marks != self.marks.0 {
+            if marks == Marks::default() {
+                spare = self.photo.as_ref().is_some_and(|(p, _)| p.bgra.len() > LARGE);
+            } else {
+                // Hacen falta los píxeles sin convertir, que no se guardan.
+                self.photo = None;
+            }
+            self.marks = (marks, Vec::new());
         }
         let before = self.photo.as_ref().map_or(0, |(p, _)| p.bgra.len());
         match canvas {
@@ -200,21 +242,24 @@ impl Renderer {
                 let props = bitmap_props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
                 let size = D2D_SIZE_U { width: p.w, height: p.h };
                 self.photo = None;
-                self.marks = None;
+                self.marks.1.clear();
                 // SAFETY: `bgra` contiene `h` filas de `w * 4` bytes.
                 let b = unsafe { self.context.CreateBitmap(size, Some(p.bgra.as_ptr().cast()), p.w * 4, &props)? };
                 let converted = color::convert(&self.context, &b, size, &p.color, &self.screen)?;
                 // La copia sin convertir sobra.
-                spare = converted.is_some() && p.bgra.len() > LARGE && !clipping;
-                if clipping {
-                    self.marks = Some(crate::clipping::marks(&self.context, &b)?);
+                spare = converted.is_some() && p.bgra.len() > LARGE && !marks.clipping;
+                if marks.clipping {
+                    self.marks.1.extend(crate::clipping::marks(&self.context, &b)?);
+                }
+                if marks.focus {
+                    self.marks.1.extend(crate::focus::marks(&self.context, &b)?);
                 }
                 self.photo = Some((p.clone(), converted.unwrap_or(b)));
             }
             Canvas::Photo(_) => {}
             _ => {
                 self.photo = None;
-                self.marks = None;
+                self.marks.1.clear();
             }
         }
         // SAFETY: llamadas de dibujo entre BeginDraw y EndDraw en el hilo de la ventana.
@@ -273,10 +318,10 @@ impl Renderer {
         unsafe {
             self.context.SetTransform(&rotation(turns, center));
             self.context.DrawBitmap(bitmap, Some(&to), 1.0, mode, None, None);
-            if let Some(marks) = &self.marks {
+            if !self.marks.1.is_empty() {
                 let place = Matrix3x2 { m11: scale, m12: 0.0, m21: 0.0, m22: h / p.h as f32, m31: x, m32: y };
                 self.context.SetTransform(&(place * rotation(turns, center)));
-                for m in marks {
+                for m in &self.marks.1 {
                     self.context.DrawImage(m, None, None, mode, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 }
             }

@@ -57,6 +57,8 @@ pub enum Command {
     Favorite,
     /// Muestra solo las favoritas de la carpeta, o vuelve a mostrar todas.
     ToggleFavorites(Instant),
+    /// Resalta las zonas enfocadas, o deja de hacerlo.
+    ToggleFocus(Instant),
     /// Empieza la presentación a pantalla completa, o la termina.
     Slideshow(Instant),
     /// Venció el plazo de `Effect::WaitSlide`.
@@ -147,6 +149,8 @@ pub struct App {
     pub filtered: bool,
     /// Se marcan las luces quemadas y las sombras sin detalle.
     pub clipping: bool,
+    /// Se resaltan las zonas enfocadas.
+    pub focus: bool,
     /// Presentación en marcha, y si ya se estaba a pantalla completa al empezarla.
     slides: Option<bool>,
     /// Últimos datos recibidos, que pueden ser de una foto anterior.
@@ -190,6 +194,7 @@ impl App {
             strip: false,
             filtered: false,
             clipping: false,
+            focus: false,
             slides: None,
             info: None,
             asked: None,
@@ -391,6 +396,14 @@ impl App {
                 let text = if by_date { text::SORTED_BY_DATE } else { text::SORTED_BY_NAME };
                 effects.extend(self.run(Command::Notify(text, now)));
                 effects
+            }
+            Command::ToggleFocus(now) => {
+                self.focus = !self.focus;
+                if self.focus {
+                    return self.run(Command::Notify(text::FOCUS, now));
+                }
+                self.notice.take_if(|(t, _)| *t == text::FOCUS);
+                vec![Effect::Redraw]
             }
             Command::ToggleClipping(now) => {
                 self.clipping = !self.clipping;
@@ -1987,5 +2000,17 @@ mod tests {
         let mut empty = App::new(FIT);
         assert!(empty.run(Command::Slideshow(Instant::now())).is_empty());
         assert!(!empty.playing());
+    }
+
+    #[test]
+    fn focus_marks_toggle_and_stay_between_photos() {
+        let mut a = app(3, &[]);
+        let t = Instant::now();
+        a.run(Command::ToggleClipping(t));
+        assert!(a.run(Command::ToggleFocus(t)).contains(&Effect::Redraw));
+        a.run(Command::Next);
+        assert_eq!((a.focus, a.clipping, a.notice().map(|n| n.0)), (true, true, Some(text::FOCUS)));
+        assert!(a.run(Command::ToggleFocus(t)).contains(&Effect::Redraw));
+        assert_eq!((a.focus, a.clipping, a.notice()), (false, true, None));
     }
 }

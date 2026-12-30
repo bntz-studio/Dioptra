@@ -33,7 +33,7 @@ use crate::folder::{EXTENSIONS, Entry, Folder, has_changed};
 use crate::instance;
 use crate::metadata::{self, Info};
 use crate::overlay::{Overlay, Thumb};
-use crate::render::{Renderer, is_lost};
+use crate::render::{Marks, Renderer, is_lost};
 use crate::shell::{self, Action, CopyError, RecycleError, Reply};
 use crate::store::{self, Store};
 use crate::text;
@@ -241,6 +241,7 @@ impl Viewer {
             fullscreen: app.fullscreen,
             filtered: app.filtered,
             clipping: app.clipping,
+            focus: app.focus,
             by_date: app.by_date(),
             playing: app.playing(),
             favorite: app.current_path().is_some_and(|p| app.store.favorite(p)),
@@ -592,7 +593,8 @@ fn paint(hwnd: HWND) {
             }
             let Some(r) = v.renderer.as_mut() else { return };
             r.set_screen(&v.screen);
-            match r.draw(&v.app.canvas, &v.app.view, v.app.turns(), v.app.clipping, overlay.as_ref()) {
+            let marks = Marks { clipping: v.app.clipping, focus: v.app.focus };
+            match r.draw(&v.app.canvas, &v.app.view, v.app.turns(), marks, overlay.as_ref()) {
                 Err(e) if is_lost(&e) => v.renderer = None,
                 _ => break,
             }
@@ -1046,6 +1048,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     VK_C if ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::Do(Action::CopyImage)),
                     VK_T if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleStrip),
                     VK_L if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleClipping(Instant::now())),
+                    VK_E if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleFocus(Instant::now())),
                     VK_I if !ctrl && lp.0 & KEY_REPEAT == 0 => send(hwnd, Command::ToggleInfo),
                     VK_O if ctrl => drop(PostMessageW(Some(hwnd), WM_OPEN_DIALOG, WPARAM(0), LPARAM(0))),
                     _ => {}

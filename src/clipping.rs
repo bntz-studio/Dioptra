@@ -55,38 +55,11 @@ pub fn marks(ctx: &ID2D1DeviceContext, photo: &ID2D1Bitmap1) -> Result<Vec<ID2D1
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Direct2D::Common::*;
-    use crate::render::{bitmap_props, offscreen};
-
-    /// Color BGR con el que se ve cada píxel BGRA con las marcas encima, sobre fondo verde.
-    fn marked(pixels: &[[u8; 4]]) -> Vec<[u8; 3]> {
-        let ctx = offscreen().unwrap();
-        let size = D2D_SIZE_U { width: pixels.len() as u32, height: 1 };
-        let alpha = D2D1_ALPHA_MODE_PREMULTIPLIED;
-        // SAFETY: todos los búferes viven durante las llamadas.
-        unsafe {
-            let from = bitmap_props(D2D1_BITMAP_OPTIONS_NONE, alpha);
-            let photo = ctx.CreateBitmap(size, Some(pixels.as_ptr().cast()), size.width * 4, &from).unwrap();
-            let target = ctx.CreateBitmap(size, None, 0, &bitmap_props(D2D1_BITMAP_OPTIONS_TARGET, alpha)).unwrap();
-            ctx.SetTarget(&target);
-            ctx.BeginDraw();
-            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }));
-            for m in marks(&ctx, &photo).unwrap() {
-                ctx.DrawImage(&m, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            }
-            ctx.EndDraw(None, None).unwrap();
-            let options = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-            let read = ctx.CreateBitmap(size, None, 0, &bitmap_props(options, alpha)).unwrap();
-            read.CopyFromBitmap(None, &target, None).unwrap();
-            let map = read.Map(D2D1_MAP_OPTIONS_READ).unwrap();
-            let row = std::slice::from_raw_parts(map.bits, pixels.len() * 4);
-            row.as_chunks::<4>().0.iter().map(|p| [p[0], p[1], p[2]]).collect()
-        }
-    }
+    use crate::render::composited;
 
     #[test]
     fn marks_only_pixels_without_detail() {
-        let got = marked(&[
+        let photo = [
             [255, 255, 255, 255],
             [252, 253, 252, 255],
             [0, 0, 0, 255],
@@ -98,11 +71,12 @@ mod tests {
             [255, 255, 0, 255],
             [128, 128, 128, 255],
             [0, 0, 0, 0],
-        ]);
-        let red = |p: &[u8; 3]| p[2] > 200 && p[1] < 100;
-        let blue = |p: &[u8; 3]| p[0] > 200 && p[2] < 100;
+        ];
+        let got = composited(&photo, photo.len(), marks);
+        let red = |p: &[u8; 4]| p[2] > 200 && p[1] < 100;
+        let blue = |p: &[u8; 4]| p[0] > 200 && p[2] < 100;
         assert!(got[..2].iter().all(red), "luces: {got:?}");
         assert!(got[2..4].iter().all(blue), "sombras: {got:?}");
-        assert!(got[4..].iter().all(|p| p[1] >= 250 && p[0] <= 5 && p[2] <= 5), "sin marcar: {got:?}");
+        assert!(got[4..].iter().all(|p| *p == [0, 0, 0, 255]), "sin marcar: {got:?}");
     }
 }

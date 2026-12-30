@@ -53,6 +53,11 @@ pub const SHOW_CLIPPING: &str = "Marcar luces y sombras";
 pub const HIDE_CLIPPING: &str = "Quitar marcas";
 /// Explica los colores al activarlas.
 pub const CLIPPING: &str = "Rojo: quemado · Azul: sin detalle";
+pub const SHOW_FOCUS: &str = "Resaltar lo enfocado";
+/// Sustituye a la anterior mientras se resalta.
+pub const HIDE_FOCUS: &str = "Quitar resaltado";
+/// Explica el color al activarlo.
+pub const FOCUS: &str = "Verde: zonas enfocadas";
 pub const DEFAULT_APPS: &str = "Aplicaciones predeterminadas";
 /// Etiquetas del panel de información.
 pub const CAMERA: &str = "Cámara";
