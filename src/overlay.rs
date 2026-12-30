@@ -19,6 +19,8 @@ use crate::ui::{Control, Hit, Layout, Menu, Rect, labels};
 pub struct Overlay {
     pub layout: Layout,
     pub opacity: f32,
+    /// Opacidad propia de las flechas anterior y siguiente.
+    pub arrows: [f32; 2],
     pub scale: f32,
     pub hover: Option<Hit>,
     /// Texto y cuántos caracteres del principio son el nombre.
@@ -39,6 +41,16 @@ pub struct Overlay {
     pub rows: Vec<(&'static str, String)>,
     pub histogram: Option<Histogram>,
     pub thumbs: Vec<Thumb>,
+}
+
+impl Overlay {
+    fn level(&self, c: Control) -> f32 {
+        match c {
+            Control::Prev => self.arrows[0],
+            Control::Next => self.arrows[1],
+            _ => 1.0,
+        }
+    }
 }
 
 /// Miniatura de la tira, en el orden de `layout.strip`.
@@ -265,6 +277,19 @@ impl Painter<'_> {
 }
 
 impl Painter<'_> {
+    /// Dibuja con una opacidad propia. La capa se cierra aunque `draw` falle.
+    unsafe fn faded<T>(&self, r: Rect, level: f32, draw: impl FnOnce() -> T) -> T {
+        if level >= 1.0 {
+            return draw();
+        }
+        unsafe {
+            push_layer(self.ctx, r, None, level);
+            let result = draw();
+            self.ctx.PopLayer();
+            result
+        }
+    }
+
     /// Superficie translúcida con desenfoque y borde.
     unsafe fn surface(&self, r: Rect, radius: f32, blurred: &ID2D1Image) -> Result<()> {
         let ctx = self.ctx;
@@ -431,7 +456,10 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
     let l = &o.layout;
     let mut panels = vec![(l.titlebar, 0.0)];
     panels.extend(
-        l.items.iter().filter(|(c, _)| matches!(c, Control::Prev | Control::Next)).map(|(_, r)| (*r, r.w / 2.0)),
+        l.items
+            .iter()
+            .filter(|(c, _)| matches!(c, Control::Prev | Control::Next) && o.level(*c) > 0.0)
+            .map(|(_, r)| (*r, r.w / 2.0)),
     );
     if !o.counter.is_empty() {
         panels.push((l.counter, l.counter.h / 2.0));
@@ -518,10 +546,13 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
             .iter()
             .zip(&blurred)
             .take(chrome)
-            .try_for_each(|((r, radius), image)| p.surface(*r, *radius, image));
+            .try_for_each(|((r, radius), image)| {
+                let arrow = l.items.iter().find(|(_, a)| a == r).map_or(1.0, |(c, _)| o.level(*c));
+                p.faded(*r, arrow, || p.surface(*r, *radius, image))
+            });
         let title = surfaces.and_then(|()| p.title());
         for (c, r) in &l.items {
-            p.control(*c, *r);
+            p.faded(*r, o.level(*c), || p.control(*c, *r));
         }
         for r in &l.separators {
             ctx.FillRectangle(&rectf(*r), p.with(&BORDER));

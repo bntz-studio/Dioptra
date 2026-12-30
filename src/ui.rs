@@ -14,6 +14,10 @@ const STRIP: f32 = 76.0;
 /// Franja inferior que hace aparecer la tira.
 const EDGE: f32 = 4.0;
 const FADE: Duration = Duration::from_millis(300);
+/// Lo que tarda una flecha en aparecer o irse.
+const ARROW_FADE: Duration = Duration::from_millis(150);
+/// Datos que puede llegar a mostrar el panel.
+const MAX_ROWS: usize = 7;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -26,6 +30,9 @@ pub struct Rect {
 impl Rect {
     pub fn contains(&self, p: Point) -> bool {
         p.0 >= self.x && p.0 < self.x + self.w && p.1 >= self.y && p.1 < self.y + self.h
+    }
+    fn grown(&self, m: f32) -> Rect {
+        Rect { x: self.x - m, y: self.y - m, w: self.w + m * 2.0, h: self.h + m * 2.0 }
     }
     pub fn overlaps(&self, o: &Rect) -> bool {
         self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
@@ -296,7 +303,7 @@ impl Layout {
         self.toast = Some(Toast { rect, label, undo });
     }
 
-    /// Añade el panel de información arriba a la derecha y aparta la flecha.
+    /// Añade el panel de información arriba a la derecha y baja las flechas si las taparía.
     pub fn add_panel(&mut self, count: usize, scale: f32) {
         let px = |v: f32| (v * scale).round();
         let (w, pad, row, chart) = (px(280.0), px(14.0), px(22.0), px(72.0));
@@ -304,15 +311,25 @@ impl Layout {
         // El contador solo estorba si llega hasta el panel.
         let above = if self.counter.x + self.counter.w > x { self.counter.y } else { self.dock.y };
         let toast = self.toast.as_ref().filter(|t| t.rect.x + t.rect.w > x).map_or(f32::MAX, |t| t.rect.y);
-        let bottom = self.dock.y.min(above).min(toast) - px(8.0);
+        let free = self.dock.y.min(above) - px(8.0);
         let first = y + pad + chart + px(10.0);
-        let count = count.min(((bottom - pad - first) / row).max(0.0) as usize);
+        let fits = |bottom: f32| ((bottom - pad - first) / row).max(0.0) as usize;
+        // Como si estuviera lleno, para que las flechas no salten de una foto a otra.
+        let full = first + row * count.max(MAX_ROWS).min(fits(free)) as f32 + pad;
+        let count = count.min(fits(free.min(toast)));
         let inner = Rect { x: x + pad, y: y + pad, w: w - pad * 2.0, h: chart };
         let rows = (0..count).map(|i| Rect { y: first + row * i as f32, h: row, ..inner }).collect();
         let rect = Rect { x, y, w, h: first + row * count as f32 + pad - y };
         self.panel = Some(Panel { rect, histogram: inner, rows });
-        if let Some((_, r)) = self.items.iter_mut().find(|(c, _)| *c == Control::Next) {
-            r.x = x - px(12.0) - r.w;
+        let limit = self.dock.y.min(self.counter.y) - px(8.0);
+        for (c, r) in self.items.iter_mut().filter(|(c, _)| matches!(c, Control::Prev | Control::Next)) {
+            let below = r.y.max(full + px(12.0));
+            if below + r.h <= limit {
+                r.y = below;
+            } else if *c == Control::Next {
+                // En ventanas muy bajas solo cabe al lado del panel.
+                r.x = x - px(12.0) - r.w;
+            }
         }
     }
 
@@ -376,19 +393,62 @@ pub enum Press {
     Used,
 }
 
+/// Una flecha aparece solo con el ratón cerca.
+#[derive(Clone, Copy)]
+struct Arrow {
+    near: bool,
+    /// Opacidad al empezar el último cambio y cuándo fue.
+    from: f32,
+    since: Instant,
+}
+
+impl Arrow {
+    fn level(&self, now: Instant) -> f32 {
+        let step = now.duration_since(self.since).as_secs_f32() / ARROW_FADE.as_secs_f32();
+        if self.near { (self.from + step).min(1.0) } else { (self.from - step).max(0.0) }
+    }
+    /// Devuelve `true` si cambió.
+    fn set(&mut self, near: bool, now: Instant) -> bool {
+        let changed = near != self.near;
+        if changed {
+            *self = Arrow { near, from: self.level(now), since: now };
+        }
+        changed
+    }
+}
+
 pub struct Ui {
     pub fader: Fader,
     pub hover: Option<Hit>,
     pub menu: Option<Menu>,
     /// La tira apareció al acercar el ratón al borde inferior.
     pub peek: bool,
+    /// Flechas anterior y siguiente.
+    arrows: [Arrow; 2],
     pressed: Option<Hit>,
     mouse: Option<Point>,
 }
 
 impl Ui {
     pub fn new(now: Instant) -> Ui {
-        Ui { fader: Fader::new(now), hover: None, menu: None, peek: false, pressed: None, mouse: None }
+        Ui { fader: Fader::new(now), hover: None, menu: None, peek: false, arrows: [Arrow { near: false, from: 0.0, since: now }; 2], pressed: None, mouse: None }
+    }
+
+    /// Opacidad de las flechas anterior y siguiente, aparte de la de los demás controles.
+    pub fn arrows(&self, now: Instant) -> [f32; 2] {
+        self.arrows.map(|a| a.level(now))
+    }
+
+    /// Alguna flecha está apareciendo o yéndose.
+    pub fn arrows_changing(&self, now: Instant) -> bool {
+        self.arrows.iter().any(|a| a.level(now) != a.near as u8 as f32)
+    }
+
+    /// Marca qué flechas están cerca de `p`. Devuelve `true` si alguna cambió.
+    fn approach(&mut self, now: Instant, p: Option<Point>, l: &[(Control, Rect)]) -> bool {
+        let near = |c| p.is_some_and(|p| l.iter().any(|(k, r)| *k == c && r.grown(r.w * 2.5).contains(p)));
+        let [prev, next] = &mut self.arrows;
+        prev.set(near(Control::Prev), now) | next.set(near(Control::Next), now)
     }
 
     /// Abre un menú, o lo cierra si ya estaba abierto.
@@ -419,7 +479,7 @@ impl Ui {
         let hover = l.hit(p);
         let changed = hover != self.hover;
         self.hover = hover;
-        changed || faded
+        self.approach(now, Some(p), &l.items) || changed || faded
     }
 
     /// Muestra la tira al tocar el borde inferior y la quita al salir de ella.
@@ -437,7 +497,7 @@ impl Ui {
         if had {
             self.fader.activity(now);
         }
-        had
+        self.approach(now, None, &[]) || had
     }
 
     pub fn press(&mut self, now: Instant, p: Point, l: &Layout) -> Press {
@@ -843,5 +903,53 @@ mod tests {
         assert_eq!(u.release(p, &l), Some(Hit::Control(Control::More)));
         u.toggle_menu(Menu::More);
         assert_eq!(u.menu, None);
+    }
+
+    #[test]
+    fn arrows_stay_at_the_edges_with_the_panel_open() {
+        for win in [(960.0, 577.0), (1280.0, 760.0), (1920.0, 1200.0)] {
+            for s in [1.0, 1.5, 2.0] {
+                for strip in [None, Some((5, 20))] {
+                    let size = (win.0 * s, win.1 * s);
+                    let with = |panel| compose(size, s, &Parts { strip, panel, ..parts() });
+                    let of = |l: &Layout, c| l.items.iter().find(|(k, _)| *k == c).unwrap().1;
+                    let (l, plain) = (with(Some(7)), with(None));
+                    let (prev, next) = (of(&l, Control::Prev), of(&l, Control::Next));
+                    assert_eq!((prev.x, next.x), (of(&plain, Control::Prev).x, of(&plain, Control::Next).x));
+                    assert_eq!(prev.y, next.y, "a la misma altura");
+                    for r in [l.panel.clone().unwrap().rect, l.dock, l.counter, l.titlebar] {
+                        assert!(!next.overlaps(&r) && !prev.overlaps(&r), "{win:?} {s} {strip:?} {next:?} {r:?}");
+                    }
+                    if win.1 == 1200.0 {
+                        assert_eq!(next.y, of(&plain, Control::Next).y, "si cabe, no se mueve");
+                    }
+                    // Al pasar a una foto con menos datos no debe saltar bajo el cursor.
+                    assert_eq!(of(&with(Some(1)), Control::Next), next);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_arrow_appears_when_the_mouse_gets_close() {
+        let t = Instant::now();
+        let mut u = Ui::new(t);
+        let l = layout(WIN, 1.0);
+        let (prev, next) = (at(&l, Control::Prev), at(&l, Control::Next));
+        assert_eq!(u.arrows(t), [0.0, 0.0]);
+        u.moved(t, (700.0, 450.0), &l);
+        assert_eq!(u.arrows(t + ms(500)), [0.0, 0.0], "mover el ratón por la foto no las muestra");
+        assert!(u.moved(t + ms(500), (next.0 - 90.0, next.1 + 40.0), &l), "hay que redibujar");
+        assert!((u.arrows(t + ms(575))[1] - 0.5).abs() < 0.01, "aparece poco a poco");
+        assert_eq!(u.arrows(t + ms(700)), [0.0, 1.0]);
+        assert!(!u.moved(t + ms(700), (next.0 - 80.0, next.1 + 40.0), &l), "ya estaba cerca");
+        u.moved(t + ms(800), (prev.0 + 80.0, prev.1), &l);
+        assert_eq!(u.arrows(t + ms(1000)), [1.0, 0.0]);
+        assert!(u.left(t + ms(1000)));
+        assert_eq!(u.arrows(t + ms(1200)), [0.0, 0.0]);
+        // Si cambia de idea a mitad, no da un salto.
+        u.moved(t + ms(2000), next, &l);
+        u.moved(t + ms(2075), (700.0, 450.0), &l);
+        assert!((u.arrows(t + ms(2075))[1] - 0.5).abs() < 0.01);
     }
 }

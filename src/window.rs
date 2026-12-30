@@ -214,6 +214,7 @@ impl Viewer {
             layout,
             thumbs,
             opacity,
+            arrows: self.ui.arrows(Instant::now()),
             scale,
             hover: self.ui.hover,
             title: (title, length),
@@ -518,6 +519,7 @@ fn paint(hwnd: HWND) {
         let first = !v.started && matches!(v.app.canvas, Canvas::Loading | Canvas::Photo(_));
         let overlay = ((opacity > 0.0 || v.app.panel || v.has_strip() || v.app.notice().is_some()) && !first).then(|| v.overlay(win, s, maximized, opacity));
         animating |= opacity > 0.0 && opacity < 1.0;
+        animating |= opacity > 0.0 && v.ui.arrows_changing(now);
         if matches!(v.app.canvas, Canvas::Photo(_) | Canvas::Message(_)) && !v.started {
             v.started = true;
             animating = true;

@@ -175,3 +175,7 @@ El ejecutable es `dioptra.exe` y los ajustes se guardan en `%LOCALAPPDATA%\Diopt
 ## HEIC
 
 El códec de Windows reparte cada HEIC entre todos los núcleos, así que decodificar dos a la vez retrasa la primera (unos 350 ms sola, 540 acompañada). La foto visible se decodifica sin vecinas en marcha y estas se preparan después, de una en una. Apertura media: de 840 a 560 ms. El resto es carga del códec (unos 100 ms) y decodificación.
+
+## Flechas
+
+Anterior y siguiente están siempre en los bordes y a la misma altura. Con el panel de información abierto bajan lo justo para quedar debajo de él; solo en ventanas muy bajas la derecha se coloca a su lado. Cada una aparece cuando el ratón está a unos 100 puntos y se va al alejarse o tras 3 s sin moverlo.
