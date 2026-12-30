@@ -191,3 +191,7 @@ Anterior y siguiente están siempre en los bordes y a la misma altura. Con el pa
 - `L` o el menú `…` marcan sobre la foto, en rojo, los píxeles con los tres canales a 252 o más y, en azul, los que los tienen a 3 o menos. Los transparentes no se marcan.
 - Se miran los colores del archivo, antes de adaptarlos a la pantalla. En un RAW es la vista previa de la cámara, no los datos del sensor.
 - Lo calcula la gráfica al dibujar y solo mientras está activado. Se mantiene al cambiar de foto y no se recuerda al cerrar. Nunca se escribe en la foto.
+
+## Teclas para moverse
+
+- `Inicio` y `Fin` van a la primera y a la última foto de la carpeta, o de las favoritas si solo se ven esas. `Espacio` pasa a la siguiente y `Mayús+Espacio` vuelve a la anterior. En los extremos no dan la vuelta.

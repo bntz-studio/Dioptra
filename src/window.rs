@@ -467,6 +467,18 @@ fn scroll_strip(hwnd: HWND, turns: f32, over: Option<Point>) -> bool {
     state.flatten().is_some()
 }
 
+/// Teclas que cambian de foto.
+fn navigation(key: VIRTUAL_KEY, shift: bool) -> Option<Command> {
+    Some(match key {
+        VK_SPACE if shift => Command::Prev,
+        VK_RIGHT | VK_SPACE => Command::Next,
+        VK_LEFT => Command::Prev,
+        VK_HOME => Command::First,
+        VK_END => Command::Last,
+        _ => return None,
+    })
+}
+
 fn press(hwnd: HWND, p: Point) -> Press {
     let (win, s) = (client_size(hwnd), scale(hwnd));
     let press = with(hwnd, |v| {
@@ -986,9 +998,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_KEYDOWN => {
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-                match VIRTUAL_KEY(wp.0 as u16) {
-                    VK_RIGHT => send(hwnd, Command::Next),
-                    VK_LEFT => send(hwnd, Command::Prev),
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                let key = VIRTUAL_KEY(wp.0 as u16);
+                if let Some(c) = navigation(key, shift) {
+                    send(hwnd, c);
+                    return LRESULT(0);
+                }
+                match key {
                     VK_ESCAPE => {
                         if with(hwnd, |v| v.ui.menu.take().is_some()) == Some(true) {
                             invalidate(hwnd);
@@ -1001,7 +1017,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     VK_S if !ctrl && lp.0 & KEY_REPEAT == 0 => {
                         // Los controles muestran la estrella como respuesta.
                         with(hwnd, |v| v.ui.fader.activity(Instant::now()));
-                        let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                         send(hwnd, if shift { Command::ToggleFavorites(Instant::now()) } else { Command::Favorite });
                         arm_ui_timer(hwnd);
                     }
@@ -1233,4 +1248,22 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         let _ = v.app.store.save();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_move_through_the_folder() {
+        for shift in [false, true] {
+            assert!(matches!(navigation(VK_RIGHT, shift), Some(Command::Next)));
+            assert!(matches!(navigation(VK_LEFT, shift), Some(Command::Prev)));
+            assert!(matches!(navigation(VK_HOME, shift), Some(Command::First)));
+            assert!(matches!(navigation(VK_END, shift), Some(Command::Last)));
+            assert!(navigation(VK_I, shift).is_none());
+        }
+        assert!(matches!(navigation(VK_SPACE, false), Some(Command::Next)));
+        assert!(matches!(navigation(VK_SPACE, true), Some(Command::Prev)));
+    }
 }

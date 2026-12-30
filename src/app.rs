@@ -74,6 +74,9 @@ pub enum Command {
     ToggleStrip,
     /// Va a una foto por su posición en la carpeta.
     GoTo(usize),
+    /// Primera y última foto de la carpeta.
+    First,
+    Last,
     /// Sale de pantalla completa o cierra.
     Escape,
     Close,
@@ -217,6 +220,8 @@ impl App {
         match cmd {
             Command::Next => self.step(1),
             Command::Prev => self.step(-1),
+            Command::First => self.step(isize::MIN),
+            Command::Last => self.step(isize::MAX),
             Command::Open(path) => {
                 // Si se vuelve a abrir la foto eliminada, es que se quiere conservar.
                 self.pending.take_if(|(e, _)| same_path(&e.path, &path));
@@ -1748,5 +1753,16 @@ mod tests {
         a.run(Command::Expire(t + NOTICE_TIME));
         assert!(a.run(Command::ToggleClipping(t + NOTICE_TIME)).contains(&Effect::Redraw));
         assert_eq!((a.clipping, a.notice()), (false, None));
+    }
+
+    #[test]
+    fn jumps_to_both_ends_of_the_folder() {
+        let mut a = app(5, &[]);
+        let last = a.folder.as_ref().unwrap().entries.len() - 1;
+        assert_eq!(wants(&a.run(Command::Last))[0], key(last));
+        assert!(a.at_end());
+        assert!(a.run(Command::Last).is_empty(), "ya está en ella");
+        assert_eq!(wants(&a.run(Command::First))[0], key(0));
+        assert!(a.run(Command::First).is_empty());
     }
 }
