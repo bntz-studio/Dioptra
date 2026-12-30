@@ -171,3 +171,7 @@ El ejecutable es `dioptra.exe` y los ajustes se guardan en `%LOCALAPPDATA%\Diopt
 - **Copiar favoritas a…** (menú `…`): copia los archivos con estrella de la carpeta actual mediante la copia de Windows (progreso, cancelar y conflictos).
   No modifica los originales. Las que solo están en la nube se descargan, porque el usuario lo pide.
 - Descartado: copiar también el RAW o JPEG hermano, y recordar la vista entre sesiones.
+
+## HEIC
+
+El códec de Windows reparte cada HEIC entre todos los núcleos, así que decodificar dos a la vez retrasa la primera (unos 350 ms sola, 540 acompañada). La foto visible se decodifica sin vecinas en marcha y estas se preparan después, de una en una. Apertura media: de 840 a 560 ms. El resto es carga del códec (unos 100 ms) y decodificación.

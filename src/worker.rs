@@ -24,6 +24,11 @@ pub struct Done {
 type Notify = Arc<dyn Fn(Done) + Send + Sync>;
 type Decoder = Arc<dyn Fn(&Key) -> Result<Picture, DecodeError> + Send + Sync>;
 
+/// Formatos cuyo códec de Windows ya reparte cada foto entre todos los núcleos: dos a la vez se estorban.
+fn is_heavy(k: &Key) -> bool {
+    k.path.extension().is_some_and(|e| ["heic", "heif"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 struct State<K> {
     /// Última lista pedida.
     wanted: Vec<K>,
@@ -33,11 +38,14 @@ struct State<K> {
     /// Trabajos lentos, para los hilos reservados a ellos.
     slow: Vec<K>,
     running: Vec<K>,
+    /// Los de `running` que esperan a la red en vez de usar el procesador.
+    downloading: Vec<K>,
     /// Trabajos sin terminar, aviso incluido.
     busy: usize,
     quit: bool,
 }
 
+type Check<K> = fn(&K) -> bool;
 type Shared<K> = Arc<(Mutex<State<K>>, Condvar)>;
 
 pub struct Pool<K = Key> {
@@ -56,7 +64,7 @@ impl Pool {
         Pool::spawn(
             (threads, DOWNLOADS),
             false,
-            slow,
+            (slow, is_heavy),
             move |k| decoder(k).map(Arc::new),
             move |key, r| notify(Done { key, result: r.unwrap_or(Err(DecodeError::Corrupt)) }),
         )
@@ -77,22 +85,22 @@ impl<K: Clone + PartialEq + Send + 'static> Pool<K> {
         work: impl Fn(&K) -> T + Send + Sync + 'static,
         notify: impl Fn(K, Option<T>) + Send + Sync + 'static,
     ) -> Pool<K> {
-        Pool::spawn((threads, 0), background, |_| false, work, notify)
+        Pool::spawn((threads, 0), background, (|_| false, |_| false), work, notify)
     }
 
     fn spawn<T: 'static>(
         (normal, slow): (usize, usize),
         background: bool,
-        is_slow: fn(&K) -> bool,
+        (is_slow, is_heavy): (Check<K>, Check<K>),
         work: impl Fn(&K) -> T + Send + Sync + 'static,
         notify: impl Fn(K, Option<T>) + Send + Sync + 'static,
     ) -> Pool<K> {
         let (wanted, pending) = (Vec::new(), Vec::new());
-        let state = State { wanted, slow_ok: 0, pending, slow: Vec::new(), running: Vec::new(), busy: 0, quit: false };
+        let state = State { wanted, slow_ok: 0, pending, slow: Vec::new(), running: Vec::new(), downloading: Vec::new(), busy: 0, quit: false };
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
         let job = Arc::new((work, notify));
         for i in 0..normal + slow {
-            let lane = if i < normal { Lane::Normal(is_slow) } else { Lane::Slow };
+            let lane = if i < normal { Lane::Normal(is_slow, is_heavy) } else { Lane::Slow };
             let (shared, job) = (shared.clone(), job.clone());
             std::thread::spawn(move || {
                 if background {
@@ -142,14 +150,26 @@ impl<K> Drop for Pool<K> {
 }
 
 enum Lane<K> {
-    /// Aparta los trabajos lentos, según esta función.
-    Normal(fn(&K) -> bool),
+    /// Aparta los trabajos lentos, según la primera función. La segunda dice cuáles ocupan todo el procesador.
+    Normal(Check<K>, Check<K>),
     Slow,
 }
 
-impl<K> Lane<K> {
+impl<K: PartialEq> Lane<K> {
+    /// Hay un trabajo que este hilo puede empezar.
+    fn ready(&self, s: &State<K>) -> bool {
+        let Lane::Normal(_, is_heavy) = self else { return !s.slow.is_empty() };
+        let Some(next) = s.pending.first() else { return false };
+        // La foto que se está viendo nunca espera a otra.
+        if s.wanted[..s.slow_ok].contains(next) {
+            return true;
+        }
+        let mut others = s.running.iter().filter(|k| !s.downloading.contains(k)).peekable();
+        others.peek().is_none() || !is_heavy(next) && !others.any(is_heavy)
+    }
+
     fn queue<'a>(&self, s: &'a mut State<K>) -> &'a mut Vec<K> {
-        if let Lane::Normal(_) = self { &mut s.pending } else { &mut s.slow }
+        if let Lane::Normal(..) = self { &mut s.pending } else { &mut s.slow }
     }
 }
 
@@ -161,16 +181,19 @@ fn run<K: Clone + PartialEq, T>(
 ) {
     loop {
         let key = {
-            let mut s = shared.1.wait_while(shared.0.lock().unwrap(), |s| lane.queue(s).is_empty() && !s.quit).unwrap();
+            let mut s = shared.1.wait_while(shared.0.lock().unwrap(), |s| !lane.ready(s) && !s.quit).unwrap();
             if s.quit {
                 return;
             }
             let key = lane.queue(&mut s).remove(0);
             s.running.push(key.clone());
+            if let Lane::Slow = lane {
+                s.downloading.push(key.clone());
+            }
             s.busy += 1;
             key
         };
-        if let Lane::Normal(is_slow) = lane
+        if let Lane::Normal(is_slow, _) = lane
             && is_slow(&key)
         {
             let mut s = shared.0.lock().unwrap();
@@ -185,7 +208,11 @@ fn run<K: Clone + PartialEq, T>(
         }
         // Un fallo inesperado en un archivo no debe dejar el visor sin hilos.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&key)));
-        shared.0.lock().unwrap().running.retain(|k| *k != key);
+        {
+            let mut s = shared.0.lock().unwrap();
+            s.running.retain(|k| *k != key);
+            s.downloading.retain(|k| *k != key);
+        }
         notify(key, result.ok());
         shared.0.lock().unwrap().busy -= 1;
         shared.1.notify_all();
@@ -342,5 +369,86 @@ mod tests {
         [1, 2, 3].into_iter().for_each(|k| pool.push(k));
         assert!(pool.finish(WAIT));
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    type Gate = (Mutex<Vec<String>>, Condvar);
+
+    /// Dos hilos que anuncian cada trabajo y esperan permiso, dado por nombre, para terminarlo.
+    fn two_gated() -> (Pool, mpsc::Receiver<String>, Arc<Gate>) {
+        let (started, on_start) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(Vec::<String>::new()), Condvar::new()));
+        let inner = gate.clone();
+        let decoder = move |k: &Key| {
+            let name = k.path.to_string_lossy().into_owned();
+            started.send(name.clone()).unwrap();
+            drop(inner.1.wait_while(inner.0.lock().unwrap(), |open| !open.contains(&name)).unwrap());
+            Ok(pic())
+        };
+        (Pool::with_decoder(2, Arc::new(|_| ()), Arc::new(decoder)), on_start, gate)
+    }
+    fn named(names: &[&str]) -> Vec<Key> {
+        names.iter().map(|n| Key { path: n.into(), detail: Detail::Full }).collect()
+    }
+    fn open(gate: &Gate, name: &str) {
+        gate.0.lock().unwrap().push(name.into());
+        gate.1.notify_all();
+    }
+    const SHORT: Duration = Duration::from_millis(150);
+
+    #[test]
+    fn a_heic_gets_the_whole_processor() {
+        let (pool, started, gate) = two_gated();
+        pool.set_wanted_limited(named(&["1.HEIC", "2.heic", "3.heic"]), 1);
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), "1.HEIC");
+        assert!(started.recv_timeout(SHORT).is_err(), "la vecina espera");
+        open(&gate, "1.HEIC");
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), "2.heic");
+        assert!(started.recv_timeout(SHORT).is_err(), "las vecinas, de una en una");
+        open(&gate, "2.heic");
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), "3.heic");
+        open(&gate, "3.heic");
+        assert!(pool.finish(WAIT));
+    }
+
+    #[test]
+    fn the_visible_photo_never_waits_for_a_heic_neighbor() {
+        let (pool, started, gate) = two_gated();
+        pool.set_wanted_limited(named(&["2.heic"]), 0);
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), "2.heic");
+        pool.set_wanted_limited(named(&["5.heic", "6.heic"]), 1);
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), "5.heic");
+        ["2.heic", "5.heic", "6.heic"].iter().for_each(|n| open(&gate, n));
+        assert!(pool.finish(WAIT));
+    }
+
+    #[test]
+    fn other_formats_still_load_two_at_once() {
+        let (pool, started, gate) = two_gated();
+        pool.set_wanted_limited(named(&["1.jpg", "2.jpg"]), 1);
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), "1.jpg");
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), "2.jpg");
+        ["1.jpg", "2.jpg"].iter().for_each(|n| open(&gate, n));
+        assert!(pool.finish(WAIT));
+    }
+
+    #[test]
+    fn a_heic_download_does_not_hold_the_neighbors() {
+        let (started, on_start) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let decoder = move |k: &Key| {
+            started.send(k.path.clone()).unwrap();
+            if k.path.as_os_str() == "nube.heic" {
+                gate.lock().unwrap().recv().unwrap();
+            }
+            Ok(pic())
+        };
+        let pool = Pool::with_lanes(2, Arc::new(|_| ()), Arc::new(decoder), |k| k.path.as_os_str() == "nube.heic");
+        pool.set_wanted_limited(named(&["nube.heic", "2.heic"]), 1);
+        let mut got = [on_start.recv_timeout(WAIT).unwrap(), on_start.recv_timeout(WAIT).unwrap()];
+        got.sort();
+        assert_eq!(got, ["2.heic", "nube.heic"].map(std::path::PathBuf::from));
+        go.send(()).unwrap();
+        assert!(pool.finish(WAIT));
     }
 }
