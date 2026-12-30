@@ -199,10 +199,10 @@ pub fn zoom_command(item: usize) -> Command {
 /// Grupos del menú `…`: cada opción con su atajo.
 const MORE: [&[(&str, &str)]; 5] = [
     &[(text::SLIDESHOW, "F5"), (text::FULLSCREEN, "F11")],
-    &[(text::MARK_FAVORITE, "S"), (text::ONLY_FAVORITES, "Mayús+S"), (text::COPY_FAVORITES, "")],
+    &[(text::MARK_FAVORITE, "S"), (text::ONLY_FAVORITES, text::ONLY_FAVORITES_KEYS), (text::COPY_FAVORITES, "")],
     &[(text::SHOW_FOCUS, "E"), (text::SHOW_CLIPPING, "L"), (text::SORT_BY_DATE, "")],
-    &[(text::REVEAL, "Ctrl+Mayús+E"), (text::COPY_PATH, ""), (text::WALLPAPER, ""), (text::DEFAULT_APPS, "")],
-    &[(text::DELETE, "Supr")],
+    &[(text::REVEAL, text::REVEAL_KEYS), (text::COPY_PATH, ""), (text::WALLPAPER, ""), (text::DEFAULT_APPS, ""), (text::LANGUAGE, "")],
+    &[(text::DELETE, text::DELETE_KEY)],
 ];
 
 pub fn labels(menu: Menu) -> Vec<&'static str> {
@@ -231,6 +231,7 @@ pub fn more_command(item: usize, now: Instant) -> Option<Command> {
         text::REVEAL => Command::Do(Action::Reveal),
         text::COPY_PATH => Command::Do(Action::CopyPath),
         text::WALLPAPER => Command::Do(Action::Wallpaper),
+        text::LANGUAGE => Command::ToggleLanguage(now),
         text::DELETE => Command::Delete(now),
         _ => Command::Do(Action::DefaultApps),
     })
@@ -651,7 +652,7 @@ fn decimal(v: f64) -> String {
 /// Cámara, objetivo con focal, y color. Se omite lo que falta.
 pub fn info_rows(i: &Info) -> Vec<String> {
     let e = &i.exif;
-    let lens: Vec<&str> = [&e.lens, &e.focal].into_iter().flatten().map(String::as_str).collect();
+    let lens: Vec<String> = e.lens.iter().cloned().chain(e.focal.as_deref().map(text::figures)).collect();
     let lens = (!lens.is_empty()).then(|| lens.join(" · "));
     [e.camera.clone(), lens, Some(i.space.clone())].into_iter().flatten().collect()
 }
@@ -678,9 +679,9 @@ impl Title {
         let mb = bytes as f64 / (1 << 20) as f64;
         let size = if mb < 1.0 { format!("{} KB", bytes.div_ceil(1024)) } else { format!("{} MB", decimal(mb)) };
         let mut parts = vec![format!("{w} × {h}"), format!("{mp} MP"), size];
-        parts.extend(reduced.then(|| text::REDUCED.to_string()));
+        parts.extend(reduced.then(|| text::tr(text::REDUCED).to_string()));
         parts.extend(exif.into_iter().flat_map(|e| [&e.iso, &e.shutter, &e.aperture]).flatten().cloned());
-        self.rest = parts.join(" · ");
+        self.rest = text::figures(&parts.join(" · "));
         self
     }
 }
@@ -1002,7 +1003,7 @@ mod tests {
                     let l = compose((win.0 * s, win.1 * s), s, &Parts { strip, menu: Some(Menu::More), ..parts() });
                     let (r, rows) = l.menu.clone().unwrap();
                     assert!(r.x >= 0.0 && r.x + r.w <= win.0 * s && r.y >= l.titlebar.h && r.y + r.h <= win.1 * s);
-                    assert_eq!((rows.len(), l.menu_lines.len()), (13, 4));
+                    assert_eq!((rows.len(), l.menu_lines.len()), (14, 4));
                     assert!(rows[0].h >= 20.0 * s, "se lee: {rows:?}");
                     for (i, a) in rows.iter().enumerate() {
                         assert!(a.y >= r.y && a.y + a.h <= r.y + r.h);
@@ -1026,11 +1027,11 @@ mod tests {
                 vec![text::SLIDESHOW, text::FULLSCREEN],
                 vec![text::MARK_FAVORITE, text::ONLY_FAVORITES, text::COPY_FAVORITES],
                 vec![text::SHOW_FOCUS, text::SHOW_CLIPPING, text::SORT_BY_DATE],
-                vec![text::REVEAL, text::COPY_PATH, text::WALLPAPER, text::DEFAULT_APPS],
+                vec![text::REVEAL, text::COPY_PATH, text::WALLPAPER, text::DEFAULT_APPS, text::LANGUAGE],
                 vec![text::DELETE],
             ]
         );
-        assert_eq!((shortcut(0), shortcut(4), shortcut(12), shortcut(99)), ("F5", "", "Supr", ""));
+        assert_eq!((shortcut(0), shortcut(4), shortcut(13), shortcut(99)), ("F5", "", text::DELETE_KEY, ""));
         assert!(matches!(more_command(0, t), Some(Command::Slideshow(_))));
         assert!(matches!(more_command(1, t), Some(Command::Fullscreen)));
         assert!(matches!(more_command(2, t), Some(Command::Favorite)));
@@ -1043,8 +1044,9 @@ mod tests {
         assert!(matches!(more_command(9, t), Some(Command::Do(Action::CopyPath))));
         assert!(matches!(more_command(10, t), Some(Command::Do(Action::Wallpaper))));
         assert!(matches!(more_command(11, t), Some(Command::Do(Action::DefaultApps))));
-        assert!(matches!(more_command(12, t), Some(Command::Delete(_))));
-        assert!(more_command(13, t).is_none());
+        assert!(matches!(more_command(12, t), Some(Command::ToggleLanguage(_))));
+        assert!(matches!(more_command(13, t), Some(Command::Delete(_))));
+        assert!(more_command(14, t).is_none());
     }
 
     #[test]

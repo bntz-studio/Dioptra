@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::text::Language;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Data {
@@ -18,11 +20,13 @@ struct Data {
     info: bool,
     strip: bool,
     by_date: bool,
+    /// `None`: guardado por una versión que solo hablaba español.
+    language: Option<Language>,
 }
 
 impl Default for Data {
     fn default() -> Data {
-        Data { favorites: BTreeSet::new(), rotations: BTreeMap::new(), info: true, strip: false, by_date: false }
+        Data { favorites: BTreeSet::new(), rotations: BTreeMap::new(), info: true, strip: false, by_date: false, language: None }
     }
 }
 
@@ -67,11 +71,17 @@ fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
 
 impl Store {
     pub fn load(file: PathBuf) -> Store {
+        Store::load_with(file, Language::of_windows())
+    }
+
+    /// `system` es el idioma de quien aún no tiene nada guardado.
+    fn load_with(file: PathBuf, system: Language) -> Store {
         let mut s = Store::default();
+        s.data.language = Some(system);
         match std::fs::read(&file) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(bytes) => match serde_json::from_slice::<Data>(&bytes) {
                 Ok(data) => {
-                    s.data = data;
+                    s.data = Data { language: data.language.or(Some(Language::Spanish)), ..data };
                     s.saved = Arc::new(Mutex::new((0, s.data.clone())));
                 }
                 // Se aparta en lugar de perderlo.
@@ -150,6 +160,15 @@ impl Store {
         self.data.by_date = v;
     }
 
+    pub fn language(&self) -> Language {
+        self.data.language.unwrap_or(Language::Spanish)
+    }
+
+    pub fn set_language(&mut self, l: Language) {
+        self.version += 1;
+        self.data.language = Some(l);
+    }
+
     /// Lee lo que otros visores hayan guardado. Lee el disco: no llamar desde la ventana.
     pub fn reread(&self) -> Option<Shared> {
         let data = serde_json::from_slice(&std::fs::read(self.file.as_ref()?).ok()?).ok()?;
@@ -221,6 +240,9 @@ fn merge(mut disk: Data, base: &Data, mine: &Data) -> Data {
     }
     if mine.by_date != base.by_date {
         disk.by_date = mine.by_date;
+    }
+    if mine.language != base.language || disk.language.is_none() {
+        disk.language = mine.language;
     }
     disk
 }
@@ -472,5 +494,25 @@ mod tests {
         let s = Store::load(t.file());
         assert!(s.info_visible() && s.strip_visible() && s.favorite("C:/a.jpg".as_ref()));
         assert!(Store::default().info_visible());
+    }
+
+    #[test]
+    fn language_follows_windows_only_the_first_time() {
+        let t = Temp::new("idioma");
+        let new = Store::load_with(t.file(), Language::English);
+        assert_eq!(new.language(), Language::English);
+        let mut new = new;
+        new.set_strip_visible(true);
+        new.save().unwrap();
+        assert_eq!(Store::load_with(t.file(), Language::Spanish).language(), Language::English, "queda guardado");
+
+        // Quien ya usaba la app la tenía en español.
+        fs::write(t.file(), r#"{"strip":true}"#).unwrap();
+        let mut old = Store::load_with(t.file(), Language::English);
+        assert_eq!(old.language(), Language::Spanish);
+        old.set_language(Language::English);
+        old.save().unwrap();
+        let again = Store::load_with(t.file(), Language::Spanish);
+        assert!(again.language() == Language::English && again.strip_visible());
     }
 }

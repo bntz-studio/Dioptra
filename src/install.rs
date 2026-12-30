@@ -78,11 +78,11 @@ pub fn plan(exe: &Path) -> Vec<RegWrite> {
     };
     let text = |s: &str| Value::Text(s.into());
     let icon = format!("\"{exe}\",0");
-    add(&class, "", text(text::IMAGE));
+    add(&class, "", text(text::tr(text::IMAGE)));
     add(&format!("{class}\\DefaultIcon"), "", text(&icon));
     add(&format!("{class}\\shell\\open\\command"), "", text(&format!("\"{exe}\" \"%1\"")));
     add(&capabilities, "ApplicationName", text(text::APP));
-    add(&capabilities, "ApplicationDescription", text(text::ABOUT));
+    add(&capabilities, "ApplicationDescription", text(text::tr(text::ABOUT)));
     add(&capabilities, "ApplicationIcon", text(&icon));
     for ext in EXTENSIONS {
         add(&format!("{capabilities}\\FileAssociations"), &format!(".{ext}"), text(PROG_ID));
@@ -140,7 +140,7 @@ fn create_shortcut(file: &Path, exe: &Path) -> io::Result<()> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(exe))?;
-        link.SetDescription(&HSTRING::from(text::ABOUT))?;
+        link.SetDescription(&HSTRING::from(text::tr(text::ABOUT)))?;
         link.cast::<IPersistFile>()?.Save(&HSTRING::from(file), true)?;
     }
     Ok(())

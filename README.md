@@ -1,96 +1,99 @@
-<p align="center"><img src="assets/logo.webp" width="120" alt="Logo de Dioptra"></p>
+<p align="center"><img src="assets/logo.webp" width="120" alt="Dioptra logo"></p>
 
 <h1 align="center">Dioptra</h1>
 
-<p align="center">Visor de imágenes para Windows: minimalista, rápido y ligero.</p>
+<p align="center">A minimalist, fast and lightweight image viewer for Windows.</p>
 
-<p align="center"><a href="instalador/Dioptra-Instalador.exe"><b>Descargar el instalador</b></a> · <a href="#atajos">Atajos</a> · <a href="CHANGELOG.md">Cambios</a></p>
+<p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
 
-![Dioptra con una foto, el histograma y la tira de miniaturas](docs/capturas/principal.png)
+<p align="center"><a href="instalador/Dioptra-Instalador.exe"><b>Download the installer</b></a> · <a href="#shortcuts">Shortcuts</a> · <a href="CHANGELOG.md">Changelog</a></p>
 
-Dioptra abre fotos y archivos RAW de cámara casi al instante y deja la pantalla para la imagen. Los controles se ocultan solos y **nunca modifica tus fotos**.
+![Dioptra showing a photo, the histogram and the filmstrip](docs/capturas/principal.png)
 
-## Qué hace
+Dioptra opens photos and camera RAW files almost instantly and leaves the screen to the image. Its controls hide on their own, and it **never modifies your photos**.
 
-- **Ver:** zoom hacia el cursor, pantalla completa, presentación, tira de miniaturas y una ventana por cada foto que abras.
-- **Revisar:** histograma, datos de cámara y exposición, zonas enfocadas, luces quemadas y sombras sin detalle.
-- **Organizar:** favoritas, copia de favoritas a otra carpeta, orden por nombre o por fecha, compartir y envío a la Papelera con opción de deshacer.
-- **Color:** convierte del perfil de la foto al de tu pantalla.
+## What it does
 
-## Instalar
+- **View:** zoom towards the cursor, full screen, slideshow, filmstrip, and a separate window for each photo you open.
+- **Review:** histogram, camera and exposure data, areas in focus, blown highlights and shadows without detail.
+- **Organize:** favorites, copying favorites to another folder, sorting by name or date, sharing, and sending to the Recycle Bin with undo.
+- **Color:** converts from the photo's profile to your screen's.
+- **Language:** English and Spanish. It starts in the language Windows uses; change it from the `…` menu.
 
-1. Descarga [`Dioptra-Instalador.exe`](instalador/Dioptra-Instalador.exe) con el botón **Download raw file**.
-2. Ábrelo. Se instala solo para tu usuario, sin permisos de administrador.
-3. En la ventana de Windows que se abre, elige Dioptra como aplicación predeterminada si quieres.
+## Install
 
-El instalador no está firmado, así que Windows puede mostrar un aviso de SmartScreen. Para comprobar que el archivo es el original, compara su suma con [la publicada](instalador/Dioptra-Instalador.exe.sha256):
+1. Download [`Dioptra-Instalador.exe`](instalador/Dioptra-Instalador.exe) with the **Download raw file** button.
+2. Open it. It installs for your user only, without administrator rights.
+3. In the Windows settings page that opens, choose Dioptra as your default app if you like.
+
+The installer isn't signed, so Windows may show a SmartScreen warning. To check that you have the original file, compare its hash with [the published one](instalador/Dioptra-Instalador.exe.sha256):
 
 ```powershell
 Get-FileHash .\Dioptra-Instalador.exe
 ```
 
-- **Actualizar:** abre el instalador nuevo. Se conservan tus favoritas y ajustes.
-- **Desinstalar:** desde Configuración → Aplicaciones de Windows.
+- **Update:** open the new installer. Your favorites and settings are kept.
+- **Uninstall:** from Settings → Apps in Windows.
 
-**Requisitos:** Windows de 64 bits. Solo se ha probado en Windows 11.
+**Requirements:** 64-bit Windows. Only tested on Windows 11.
 
-## Formatos
+## Formats
 
-| Formato | Compatibilidad |
+| Format | Support |
 |---|---|
-| JPG, PNG, WebP, BMP, TIFF | Sí |
-| GIF | Solo el primer fotograma |
-| RAW: CR2, ARW, DNG | Sí, con la vista previa que guarda la cámara |
-| RAW: NEF, SRF, SR2, CR3, RAF | Se intentan abrir, sin garantía: no se han probado con archivos reales |
-| HEIC, HEIF, AVIF | Con las extensiones de imagen de Microsoft Store instaladas |
+| JPG, PNG, WebP, BMP, TIFF | Yes |
+| GIF | First frame only |
+| RAW: CR2, ARW, DNG | Yes, using the preview the camera embeds |
+| RAW: NEF, SRF, SR2, CR3, RAF | Attempted, with no guarantee: not tested with real files |
+| HEIC, HEIF, AVIF | With the Microsoft Store image extensions installed |
 
-## Atajos
+## Shortcuts
 
-| Tecla | Acción |
+| Key | Action |
 |---|---|
-| `←` `→` | Foto anterior o siguiente |
-| `Espacio` / `Mayús+Espacio` | Siguiente / anterior |
-| `Inicio` `Fin` | Primera o última de la carpeta |
-| Rueda | Zoom hacia el cursor |
-| Doble clic | Alternar entre ajustar y 100 % |
-| `0` / `1` | Ajustar a la ventana / 100 % |
-| `F` o `F11` | Pantalla completa |
-| `F5` | Presentación |
-| `T` | Tira de miniaturas |
-| `I` | Histograma y datos |
-| `E` o `F4` | Resaltar lo enfocado, en verde |
-| `L` | Marcar luces quemadas en rojo y sombras sin detalle en azul |
-| `R` | Rotar la vista 90° |
-| `S` / `Mayús+S` | Marcar como favorita / ver solo favoritas |
-| `Ctrl+O` | Abrir |
-| `Ctrl+C` | Copiar la imagen |
-| `Ctrl+Mayús+E` | Mostrar en el Explorador |
-| `Supr` / `Ctrl+Z` | Enviar a la Papelera / deshacer |
-| `Esc` | Salir de pantalla completa o cerrar |
+| `←` `→` | Previous or next photo |
+| `Space` / `Shift+Space` | Next / previous |
+| `Home` `End` | First or last in the folder |
+| Wheel | Zoom towards the cursor |
+| Double-click | Switch between fit and 100% |
+| `0` / `1` | Fit to window / 100% |
+| `F` or `F11` | Full screen |
+| `F5` | Slideshow |
+| `T` | Filmstrip |
+| `I` | Histogram and data |
+| `E` or `F4` | Highlight areas in focus, in green |
+| `L` | Mark blown highlights in red and shadows without detail in blue |
+| `R` | Rotate the view 90° |
+| `S` / `Shift+S` | Add to favorites / show favorites only |
+| `Ctrl+O` | Open |
+| `Ctrl+C` | Copy the image |
+| `Ctrl+Shift+E` | Show in File Explorer |
+| `Del` / `Ctrl+Z` | Send to the Recycle Bin / undo |
+| `Esc` | Exit full screen, or close |
 
-## Tus fotos y tus datos
+## Your photos and your data
 
-- Dioptra nunca escribe en una foto. Rotar solo cambia la vista.
-- Solo mueve archivos a la Papelera cuando se lo pides. Si la unidad no tiene Papelera, no borra nada.
-- No se conecta a internet ni recoge datos. Las fotos que solo están en la nube las descarga Windows cuando las abres.
-- Las favoritas, rotaciones y ajustes se guardan en `%LOCALAPPDATA%\Dioptra\dioptra.json`.
+- Dioptra never writes to a photo. Rotating only changes the view.
+- It only moves files to the Recycle Bin when you ask. If the drive has no Recycle Bin, nothing is deleted.
+- It doesn't connect to the internet or collect data. Photos stored only in the cloud are downloaded by Windows when you open them.
+- Favorites, rotations and settings are stored in `%LOCALAPPDATA%\Dioptra\dioptra.json`.
 
-## Rendimiento
+## Performance
 
-Medido en un Intel Core 7 150U con 16 GB, con los archivos ya leídos antes por Windows:
+Measured on an Intel Core 7 150U with 16 GB, with the files already read once by Windows:
 
-| Archivo | Abrir | Pasar a la siguiente |
+| File | Open | Move to the next |
 |---|---|---|
-| JPG, 25 MP | 191 ms | 4,7 ms |
-| CR2, 24 MP | 188 ms | 4,5 ms |
-| ARW, 33 MP | 207 ms | 5,4 ms |
-| HEIC, 12 MP | 961 ms | 6,8 ms |
+| JPG, 25 MP | 191 ms | 4.7 ms |
+| CR2, 24 MP | 188 ms | 4.5 ms |
+| ARW, 33 MP | 207 ms | 5.4 ms |
+| HEIC, 12 MP | 961 ms | 6.8 ms |
 
-Con el histograma visible, pasar de foto puede tardar hasta un refresco de pantalla. El método y el resto de medidas están en [docs/mediciones.md](docs/mediciones.md); son anteriores a la última mejora de HEIC y a la interfaz actual.
+With the histogram visible, moving to the next photo can take up to one screen refresh. The method and the other measurements are in [docs/mediciones.md](docs/mediciones.md) (in Spanish); they predate the latest HEIC improvement and the current interface.
 
-## Compilar
+## Build
 
-Hace falta [Rust](https://rustup.rs) 1.85 o posterior con las herramientas de C++ de Visual Studio y el SDK de Windows.
+You need [Rust](https://rustup.rs) 1.85 or later with the Visual Studio C++ tools and the Windows SDK.
 
 ```powershell
 cargo test
@@ -100,15 +103,17 @@ cargo test
 powershell -ExecutionPolicy Bypass -File herramientas\empaquetar.ps1
 ```
 
-El segundo comando genera el instalador y su suma SHA-256 en `instalador`.
+The second command creates the installer and its SHA-256 hash in `instalador`.
 
-| Carpeta | Contenido |
+| Folder | Contents |
 |---|---|
-| `src` | Código, en Rust con Direct2D y WIC |
-| `tests` | Pruebas del programa completo |
-| `docs` | [Diseño](docs/superpowers/specs/2026-12-29-visor-imagenes-design.md), plan y mediciones |
-| `herramientas` | Generación del instalador |
+| `src` | Code, in Rust with Direct2D and WIC |
+| `tests` | Whole-program tests |
+| `docs` | [Design](docs/superpowers/specs/2026-12-29-visor-imagenes-design.md), plan and measurements, in Spanish |
+| `herramientas` | Installer packaging |
 
-## Licencia
+Code comments are in Spanish.
 
-[MIT](LICENSE) © 2026 BNTZ Studio. Puedes usar, modificar y distribuir Dioptra si conservas el aviso de licencia. Las bibliotecas incluidas conservan sus licencias, en [LICENCIAS-TERCEROS.md](LICENCIAS-TERCEROS.md).
+## License
+
+[MIT](LICENSE) © 2026 BNTZ Studio. You may use, modify and distribute Dioptra as long as you keep the license notice. The included libraries keep their own licenses, listed in [LICENCIAS-TERCEROS.md](LICENCIAS-TERCEROS.md).

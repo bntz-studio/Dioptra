@@ -71,6 +71,7 @@ pub enum Command {
     NextSlide,
     /// Ordena la carpeta por fecha, o de nuevo por nombre.
     ToggleOrder(Instant),
+    ToggleLanguage(Instant),
     /// Marca las luces quemadas y las sombras sin detalle, o deja de hacerlo.
     ToggleClipping(Instant),
     /// Copia las favoritas de la carpeta a otra que elige el usuario.
@@ -100,6 +101,8 @@ pub enum Command {
 
 #[derive(Debug, PartialEq)]
 pub enum Effect {
+    /// Va antes de redibujar.
+    Language(text::Language),
     SetWanted(Vec<Key>),
     List(PathBuf),
     Refresh,
@@ -426,6 +429,13 @@ impl App {
                 }
                 let text = if by_date { text::SORTED_BY_DATE } else { text::SORTED_BY_NAME };
                 effects.extend(self.run(Command::Notify(text, now)));
+                effects
+            }
+            Command::ToggleLanguage(now) => {
+                let language = self.store.language().other();
+                self.store.set_language(language);
+                let mut effects = vec![Effect::Language(language), Effect::Save];
+                effects.extend(self.run(Command::Notify(text::LANGUAGE_CHANGED, now)));
                 effects
             }
             Command::ToggleFocus(now) => {
@@ -2066,5 +2076,18 @@ mod tests {
         assert!(a.run(Command::OpenAll(Vec::new())).is_empty());
         // Soltar cientos de fotos no abre cientos de ventanas.
         assert_eq!(launched(&a.run(Command::OpenAll((0..300).map(path).collect()))).len(), 15);
+    }
+
+    #[test]
+    fn language_changes_at_once_and_is_saved() {
+        let mut a = App::new(Detail::Fit { w: 100, h: 100 });
+        let before = a.store.language();
+        let e = a.run(Command::ToggleLanguage(Instant::now()));
+        let after = a.store.language();
+        assert_ne!(before, after);
+        assert!(e.iter().any(|e| matches!(e, Effect::Language(l) if *l == after)) && e.iter().any(|e| matches!(e, Effect::Save)));
+        assert_eq!(a.notice().map(|n| n.0), Some(text::LANGUAGE_CHANGED));
+        a.run(Command::ToggleLanguage(Instant::now()));
+        assert_eq!(a.store.language(), before);
     }
 }

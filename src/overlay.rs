@@ -12,7 +12,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::decode::Picture;
 use crate::metadata::Histogram;
-use crate::text;
+use crate::text::{self, tr};
 use crate::ui::{Control, Hit, Layout, Menu, Rect, Title, labels, shortcut};
 
 /// Todo lo que hace falta para dibujar un fotograma de los controles.
@@ -290,7 +290,7 @@ impl Painter<'_> {
                 return;
             }
             if c == Control::Fit {
-                self.text(text::FIT, r, &ACTIVE);
+                self.text(tr(text::FIT), r, &ACTIVE);
                 return;
             }
             let glyph = match c {
@@ -465,12 +465,12 @@ impl Painter<'_> {
     unsafe fn toast(&self) {
         let Some(t) = &self.o.layout.toast else { return };
         unsafe {
-            self.text(self.o.notice, t.label, &ACTIVE);
+            self.text(tr(self.o.notice), t.label, &ACTIVE);
             if let Some(r) = t.undo {
                 let hot = self.o.hover == Some(Hit::Undo);
                 let fill = if hot { &PRESSABLE_HOVER } else { &HOVER };
                 self.ctx.FillRoundedRectangle(&rounded(r, 6.0 * self.o.scale), self.with(fill));
-                self.text(text::UNDO, r, &ACTIVE);
+                self.text(tr(text::UNDO), r, &ACTIVE);
             }
         }
     }
@@ -631,10 +631,10 @@ pub fn draw(ctx: &ID2D1DeviceContext, o: &Overlay, fonts: &Fonts, uploaded: &mut
                 if menu == Menu::More {
                     let pad = (10.0 * o.scale).round();
                     let inner = Rect { x: r.x + pad, w: r.w - pad * 2.0, ..*r };
-                    p.text_in(&fonts.title, label, inner, if label == text::DELETE { &WARNING } else { &ACTIVE });
-                    p.text_in(&fonts.trailing, shortcut(i), inner, &SECONDARY);
+                    p.text_in(&fonts.title, tr(label), inner, if label == text::DELETE { &WARNING } else { &ACTIVE });
+                    p.text_in(&fonts.trailing, tr(shortcut(i)), inner, &SECONDARY);
                 } else {
-                    p.text(label, *r, if hot || o.level == Some(i) { &ACTIVE } else { &SECONDARY });
+                    p.text(&text::figures(tr(label)), *r, if hot || o.level == Some(i) { &ACTIVE } else { &SECONDARY });
                 }
             }
         }

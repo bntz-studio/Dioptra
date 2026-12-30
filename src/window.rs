@@ -191,7 +191,7 @@ impl Viewer {
             scroll: folder.map_or(0.0, |f| self.ui.strip_scroll(f.index)),
             panel: panel.then(|| self.app.last_info().map_or(ALL_ROWS, |i| ui::info_rows(i).len())),
             menu: self.ui.menu,
-            toast: self.app.notice().map(|(t, undo)| (t.chars().count(), undo)),
+            toast: self.app.notice().map(|(t, undo)| (text::tr(t).chars().count(), undo)),
         };
         ui::compose(win, scale, &parts)
     }
@@ -237,7 +237,7 @@ impl Viewer {
                     let star = if app.filtered { "★ " } else { "" };
                     format!("{star}{} / {}", f.index + 1, f.entries.len())
                 }),
-            zoom: format!("{:.0} %", app.view.zoom * 100.0),
+            zoom: text::figures(&format!("{:.0} %", app.view.zoom * 100.0)),
             menu: self.ui.menu,
             notice: app.notice().map_or("", |n| n.0),
             level,
@@ -300,6 +300,7 @@ fn perform(hwnd: HWND, effects: Vec<Effect>) {
                 unsafe { SetTimer(Some(hwnd), TIMER_CLOUD, CLOUD_WAIT_MS, None) };
             }
             Effect::Inspect(path, pic, full) => drop(with(hwnd, |v| v.info.set_wanted(vec![InfoJob { path, pic, full }]))),
+            Effect::Language(l) => text::set_language(l),
             Effect::Save => drop(with(hwnd, |v| v.saver.set_wanted(vec![v.app.store.clone()]))),
             Effect::Do(action, path, turns) => {
                 with(hwnd, |v| v.actions.push((action, path, turns)));
@@ -800,9 +801,10 @@ fn open_dialog(hwnd: HWND) -> Result<Vec<PathBuf>> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let types = HSTRING::from(EXTENSIONS.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";"));
+        let photos = HSTRING::from(text::tr(text::PHOTOS));
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: w!("Fotos"),
+            pszName: PCWSTR(photos.as_ptr()),
             pszSpec: PCWSTR(types.as_ptr()),
         }])?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM)?;
@@ -817,7 +819,7 @@ fn pick_folder(hwnd: HWND) -> Result<PathBuf> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-        dialog.SetTitle(&HSTRING::from(text::COPY_FAVORITES))?;
+        dialog.SetTitle(&HSTRING::from(text::tr(text::COPY_FAVORITES)))?;
         chosen(hwnd, &dialog)?.pop().ok_or_else(|| E_FAIL.into())
     }
 }
@@ -1275,6 +1277,7 @@ pub fn run(file: Option<PathBuf>, bench: bool) -> Result<()> {
         )?;
         // Se lee mientras se crea la ventana y se decodifica la foto.
         app.set_store(store.join().unwrap_or_default());
+        text::set_language(app.store.language());
         if !bench {
             SetTimer(Some(hwnd), TIMER_WATCH, WATCH_MS, None);
         }

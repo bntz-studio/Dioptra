@@ -342,7 +342,7 @@ impl Renderer {
         self.load_fonts()?;
         let Some((_, fonts)) = &self.fonts else { return Ok(()) };
         let area = D2D_RECT_F { left: 0.0, top: 0.0, right: self.size.0 as f32, bottom: self.size.1 as f32 };
-        let text: Vec<u16> = message.encode_utf16().collect();
+        let text: Vec<u16> = text::tr(message).encode_utf16().collect();
         unsafe {
             let brush = self.context.CreateSolidColorBrush(&SECONDARY, None)?;
             self.context.DrawText(

@@ -238,3 +238,10 @@ Se aplica su distribución sobre el visor nativo. Sustituye a lo dicho antes sob
 - **Autoocultado:** cabecera, histograma y barra se van juntos a los 3 s. Los muestran el ratón, la rueda y el teclado, salvo en una presentación. No se ocultan con un menú abierto o el ratón encima.
 - **Teclas nuevas:** `0` ajustar, `1` 100 %, `F4` enfoque y `Ctrl+Mayús+E` Explorador.
 - **No se aplica:** Tauri, comparar, recorte, revelado RAW completo, varios idiomas, ni `Espacio`, `F5` y `F` con otro uso del que ya tenían. Tampoco los botones Vista y Metadatos: repetían lo que ya hacen Ajustar e información.
+
+## Español e inglés
+
+- Una instalación nueva usa el idioma de Windows: español si lo es, inglés en los demás casos. Queda guardado. Quien ya tenía ajustes de una versión anterior sigue en español.
+- El menú `…` ofrece el otro idioma y lo cambia al momento en esa ventana. Las demás ventanas abiertas lo toman al volver a abrirse.
+- Cada texto en español es la constante que lo identifica y se traduce al mostrarlo. Una constante sin inglés no compila.
+- En inglés, las cifras llevan punto decimal y el porcentaje va sin espacio.
