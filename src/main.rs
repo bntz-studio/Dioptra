@@ -21,7 +21,8 @@ fn report(result: std::io::Result<()>, done: &str, failed: &str) -> bool {
 
 fn main() -> windows::core::Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
-    if args.next_if(|a| a == "--install").is_some() {
+    let installer = args.peek().is_none() && std::env::current_exe().is_ok_and(|e| install::is_installer(&e));
+    if installer || args.next_if(|a| a == "--install").is_some() {
         if report(install::install(), text::INSTALLED, text::INSTALL_FAILED) {
             shell::open_default_apps()?;
         }

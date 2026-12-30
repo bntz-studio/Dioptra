@@ -201,6 +201,11 @@ pub fn uninstall_in(p: &Places) -> io::Result<()> {
     Ok(())
 }
 
+/// El archivo que se descarga se llama `Dioptra-Instalador.exe`: abrirlo instala el visor.
+pub fn is_installer(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("dioptra-instalador"))
+}
+
 pub fn install() -> io::Result<()> {
     install_in(&Places::of_user()?, &std::env::current_exe()?).map(drop)
 }
@@ -212,6 +217,16 @@ pub fn uninstall() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_downloaded_file_installs_by_itself() {
+        for name in ["Dioptra-Instalador.exe", "dioptra-instalador.exe", "Dioptra-Instalador (1).exe"] {
+            assert!(is_installer(&Path::new("C:\\Descargas").join(name)), "{name}");
+        }
+        for path in ["C:\\Programs\\Dioptra\\dioptra.exe", "C:\\Dioptra-Instalador\\dioptra.exe", ""] {
+            assert!(!is_installer(Path::new(path)), "{path}");
+        }
+    }
 
     const EXE: &str = "C:\\Users\\Ñandú\\Mis programas\\dioptra.exe";
 
