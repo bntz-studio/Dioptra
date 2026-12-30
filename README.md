@@ -111,4 +111,4 @@ El segundo comando genera el instalador y su suma SHA-256 en `instalador`.
 
 ## Licencia
 
-© 2026 BNTZ Studio. Todos los derechos reservados. Las bibliotecas incluidas conservan sus licencias, en [LICENCIAS-TERCEROS.md](LICENCIAS-TERCEROS.md).
+[MIT](LICENSE) © 2026 BNTZ Studio. Puedes usar, modificar y distribuir Dioptra si conservas el aviso de licencia. Las bibliotecas incluidas conservan sus licencias, en [LICENCIAS-TERCEROS.md](LICENCIAS-TERCEROS.md).

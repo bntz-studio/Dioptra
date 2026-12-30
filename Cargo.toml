@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Visor de imágenes minimalista, rápido y ligero para Windows"
 repository = "https://github.com/bntz-studio/Dioptra"
+license = "MIT"
 readme = "README.md"
 publish = false
 
